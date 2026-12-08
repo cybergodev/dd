@@ -16,7 +16,7 @@ logger, _ := dd.New(cfg)
 
 // Option 1: Full filtering (emails, IPs, JWTs, ... — maximum coverage)
 cfg := dd.DefaultConfig()
-cfg.Security = dd.DefaultSecureConfig()
+cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStandard)
 logger, _ := dd.New(cfg)
 
 // Option 2: Industry-specific presets
@@ -39,7 +39,7 @@ logger, _ := dd.New(cfg)
 | Configuration | Risk Level | Use Case |
 |---------------|------------|----------|
 | `DefaultSecurityConfig()` (default) | **MEDIUM** | General production |
-| `DefaultSecureConfig()` | **LOW** | High-security environments |
+| `SecurityConfigForLevel(SecurityLevelStandard)` | **LOW** | High-security environments |
 | Industry presets | **LOW** | Compliance requirements |
 | `SecurityLevelDevelopment` (no filtering) | **HIGH** | Local development only |
 
@@ -73,7 +73,7 @@ DD provides built-in protection against accidental logging of sensitive informat
 - Phone numbers (multiple formats)
 - Database connection strings
 
-**Full Filtering** (`DefaultSecureConfig()` — all basic patterns, plus):
+**Full Filtering** (`SecurityConfigForLevel(SecurityLevelStandard)` — all basic patterns, plus):
 - JWT tokens (eyJ* format)
 - Google API keys (AIza* format)
 - Email addresses
@@ -93,7 +93,7 @@ DD provides built-in protection against accidental logging of sensitive informat
 // Basic filtering is enabled by default (DefaultSecurityConfig()).
 // For full filtering (emails, IPs, JWTs, ...):
 config := dd.DefaultConfig()
-config.Security = dd.DefaultSecureConfig()
+config.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStandard)
 logger, _ := dd.New(config)
 
 // Custom filtering patterns
@@ -438,7 +438,7 @@ user input or potentially sensitive data:
 cfg := dd.DefaultConfig()
 cfg.Level = dd.LevelInfo
 cfg.Format = dd.FormatJSON
-cfg.Security = dd.DefaultSecureConfig() // full filtering
+cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStandard) // full filtering
 target := dd.FileOutput("logs/app.log")
 target.MaxSizeMB = 100
 target.MaxBackups = 30

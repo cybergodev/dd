@@ -4,9 +4,52 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+// appendJSONFloat64 and appendJSONFloat32 format floats exactly as encoding/json does:
+// shortest 'f' form for magnitudes in [1e-6, 1e21), shortest 'e' form otherwise,
+// with two-digit negative exponents squeezed ("e-09" -> "e-9").
+// The previous 'g' formatting produced different text (1e+06 vs 1000000) for the same value,
+// depending on whether sibling fields sent the entry down the fast or the standard path.
+func appendJSONFloat64(buf *bytes.Buffer, v float64) {
+	var scratch [32]byte
+	b := strconv.AppendFloat(scratch[:0], v, jsonFloatFormat(math.Abs(v)), -1, 64)
+	b = cleanJSONExponent(b)
+	buf.Write(b)
+}
+
+func appendJSONFloat32(buf *bytes.Buffer, v float32) {
+	var scratch [32]byte
+	b := strconv.AppendFloat(scratch[:0], float64(v), jsonFloatFormat(math.Abs(float64(v))), -1, 32)
+	b = cleanJSONExponent(b)
+	buf.Write(b)
+}
+
+// jsonFloatFormat picks strconv's shortest-representation verb,
+// matching encoding/json's floatEncoder thresholds.
+func jsonFloatFormat(abs float64) byte {
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		return 'e'
+	}
+	return 'f'
+}
+
+// cleanJSONExponent rewrites a trailing e-0X exponent as e-X,
+// matching encoding/json ("1e-07" -> "1e-7").
+// It only inspects the last four bytes, so digits inside the mantissa can never match.
+func cleanJSONExponent(b []byte) []byte {
+	n := len(b)
+	if n >= 4 && b[n-4] == 'e' && b[n-3] == '-' && b[n-2] == '0' {
+		b[n-2] = b[n-1]
+		b = b[:n-1]
+	}
+	return b
+}
 
 // jsonEncoderPool pools json.Encoder objects for JSON encoding.
 // Each encoder is paired with a buffer and reused across calls.
@@ -15,17 +58,12 @@ var jsonEncoderPool = sync.Pool{
 		buf := &bytes.Buffer{}
 		buf.Grow(1024) // optimized for typical JSON entries
 		enc := json.NewEncoder(buf)
-		// SECURITY: Enable HTML escaping to prevent XSS attacks when logs are
-		// rendered in HTML contexts (e.g., log viewers). This must match the
-		// behavior in writeJSONString which also escapes <, >, & characters.
+		// SECURITY: Enable HTML escaping to prevent XSS attacks when logs are rendered in HTML contexts,
+		// matching writeJSONString, which also escapes <, >, & characters.
 		enc.SetEscapeHTML(true)
 		return &pooledEncoder{buf: buf, enc: enc}
 	},
 }
-
-// (The former jsonBuilderPool is gone: the JSON fast path writes directly
-// into the caller's line buffer — see formatJSONFastInto — so there is no
-// intermediate builder buffer to pool or zero.)
 
 // pooledEncoder holds a buffer and encoder pair for reuse.
 type pooledEncoder struct {
@@ -33,18 +71,8 @@ type pooledEncoder struct {
 	enc *json.Encoder
 }
 
-// File system and retry configuration constants.
-const (
-	// FilePermissions is the permission mode for creating files (rw-------).
-	// Only the owner has read and write permissions. This is more restrictive
-	// than DirPermissions (0700) because files don't need execute permission.
-	FilePermissions = 0600
-	// RetryAttempts is the number of times to retry file operations before giving up.
-	RetryAttempts = 3
-	// RetryDelay is the duration to wait between retry attempts.
-	RetryDelay = 10 * time.Millisecond
-)
-
+// DefaultJSONFieldNames returns the standard JSON member names for a log entry:
+// timestamp, level, caller, message, fields.
 func DefaultJSONFieldNames() *JSONFieldNames {
 	return &JSONFieldNames{
 		Timestamp: "timestamp",
@@ -55,6 +83,8 @@ func DefaultJSONFieldNames() *JSONFieldNames {
 	}
 }
 
+// MergeWithDefaults replaces every empty member of f with its DefaultJSONFieldNames value;
+// nil returns the defaults.
 func MergeWithDefaults(f *JSONFieldNames) *JSONFieldNames {
 	if f == nil {
 		return DefaultJSONFieldNames()
@@ -92,19 +122,18 @@ func MergeWithDefaults(f *JSONFieldNames) *JSONFieldNames {
 	return result
 }
 
-// FormatJSON formats a map as JSON using a fast path for simple types
-// and falling back to encoding/json for complex types.
+// FormatJSON formats a map as JSON using a fast path for simple types,
+// falling back to encoding/json for complex types.
 func FormatJSON(entry map[string]any, opts *JSONOptions) string {
 	var buf bytes.Buffer
 	FormatJSONInto(&buf, entry, opts)
 	return buf.String()
 }
 
-// FormatJSONInto writes the JSON encoding of entry into dst, taking the same
-// fast/standard paths as FormatJSON but writing bytes straight into dst so
-// hot callers (the log formatter) avoid materializing an intermediate string
-// per entry. On the standard-path encode error dst is reset and an error
-// object is written instead.
+// FormatJSONInto writes the JSON encoding of entry into dst,
+// taking the same fast/standard paths as FormatJSON but writing bytes straight into dst,
+// so hot callers (the log formatter) avoid materializing an intermediate string per entry.
+// On the standard-path encode error dst is reset and an error object is written instead.
 func FormatJSONInto(dst *bytes.Buffer, entry map[string]any, opts *JSONOptions) {
 	if opts == nil {
 		opts = &JSONOptions{PrettyPrint: false, Indent: "  "}
@@ -127,7 +156,7 @@ func FormatJSONInto(dst *bytes.Buffer, entry map[string]any, opts *JSONOptions) 
 
 // formatJSONFastInto attempts to build compact JSON without reflection,
 // writing directly into dst (which must be empty on entry).
-// Returns true on success; on a complex type it resets dst and returns false
+// Returns true on success; on a complex type it resets dst and returns false,
 // so the caller can retry via the standard encoder.
 // SECURITY: Uses no pooled buffers, so there is nothing to clear on exit —
 // dst's lifecycle (including zeroing) belongs to the caller.
@@ -167,6 +196,80 @@ func formatJSONFastInto(dst *bytes.Buffer, entry map[string]any) bool {
 // SECURITY: Includes depth limit to prevent stack overflow from deeply nested structures.
 func writeJSONValueFast(buf *bytes.Buffer, v any) bool {
 	return writeJSONValueFastWithDepth(buf, v, 0)
+}
+
+// writeJSONFieldFast writes a Field's typed-union value without reflection.
+// Typed kinds read their slots directly and never allocate;
+// Any-kind fields defer to writeJSONValueFast,
+// returning false when the boxed value needs the standard encoder.
+func writeJSONFieldFast(buf *bytes.Buffer, f Field) bool {
+	switch f.Type {
+	case FieldTypeString:
+		writeJSONString(buf, f.str)
+		return true
+	case FieldTypeInt:
+		appendInt(buf, int64(f.num))
+		return true
+	case FieldTypeInt8:
+		appendInt(buf, int64(int8(f.num)))
+		return true
+	case FieldTypeInt16:
+		appendInt(buf, int64(int16(f.num)))
+		return true
+	case FieldTypeInt32:
+		appendInt(buf, int64(int32(f.num)))
+		return true
+	case FieldTypeInt64:
+		appendInt(buf, int64(f.num))
+		return true
+	case FieldTypeUint:
+		appendUint(buf, f.num)
+		return true
+	case FieldTypeUint8:
+		appendUint(buf, uint64(uint8(f.num)))
+		return true
+	case FieldTypeUint16:
+		appendUint(buf, uint64(uint16(f.num)))
+		return true
+	case FieldTypeUint32:
+		appendUint(buf, uint64(uint32(f.num)))
+		return true
+	case FieldTypeUint64:
+		appendUint(buf, f.num)
+		return true
+	case FieldTypeFloat64:
+		v := math.Float64frombits(f.num)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			buf.WriteString("null")
+			return true
+		}
+		appendJSONFloat64(buf, v)
+		return true
+	case FieldTypeFloat32:
+		v := float32(math.Float64frombits(f.num))
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			buf.WriteString("null")
+			return true
+		}
+		appendJSONFloat32(buf, v)
+		return true
+	case FieldTypeBool:
+		if f.num != 0 {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return true
+	case FieldTypeDuration:
+		writeJSONString(buf, time.Duration(int64(f.num)).String())
+		return true
+	case FieldTypeTime:
+		t, _ := f.anyV.(time.Time)
+		writeJSONString(buf, t.Format(time.RFC3339Nano))
+		return true
+	default: // FieldTypeAny
+		return writeJSONValueFast(buf, f.anyV)
+	}
 }
 
 // maxJSONDepth limits the maximum nesting depth for JSON structures.
@@ -216,10 +319,21 @@ func writeJSONValueFastWithDepth(buf *bytes.Buffer, v any, depth int) bool {
 		appendUint(buf, uint64(val))
 		return true
 	case float64:
-		appendFloat64(buf, val)
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			// NaN/±Inf have no JSON number form, and strconv renders them as bare NaN/+Inf tokens,
+			// corrupting the line for every strict parser.
+			// null matches encoding/json's only lossless option.
+			buf.WriteString("null")
+			return true
+		}
+		appendJSONFloat64(buf, val)
 		return true
 	case float32:
-		appendFloat32(buf, val)
+		if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
+			buf.WriteString("null")
+			return true
+		}
+		appendJSONFloat32(buf, val)
 		return true
 	case bool:
 		if val {
@@ -232,7 +346,10 @@ func writeJSONValueFastWithDepth(buf *bytes.Buffer, v any, depth int) bool {
 		buf.WriteString("null")
 		return true
 	case time.Time:
-		writeJSONString(buf, val.Format(time.RFC3339))
+		// RFC3339Nano matches time.Time's MarshalJSON:
+		// plain RFC3339 silently drops sub-second precision whenever the fast path renders the value,
+		// which the slow path encodes with fractional seconds.
+		writeJSONString(buf, val.Format(time.RFC3339Nano))
 		return true
 	case time.Duration:
 		writeJSONString(buf, val.String())
@@ -294,7 +411,11 @@ func writeJSONValueFastWithDepth(buf *bytes.Buffer, v any, depth int) bool {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			appendFloat64(buf, f)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				buf.WriteString("null")
+				continue
+			}
+			appendJSONFloat64(buf, f)
 		}
 		buf.WriteByte(']')
 		return true
@@ -334,8 +455,10 @@ func writeJSONValueFastWithDepth(buf *bytes.Buffer, v any, depth int) bool {
 
 // needsJSONEscape is the combined lookup table for writeJSONString's bulk scan.
 // Characters requiring escape: 0x00-0x1F (control chars), '"', '\\', '<', '>', '&'.
-// A single table (previously two, OR-ed per byte) halves the loads in the scan,
+// A single table halves the loads in the scan,
 // which is the path every clean string takes.
+// The scan additionally diverts any byte >= 0x80 to the slow path,
+// where UTF-8 validity is decided.
 var needsJSONEscape = func() (t [256]bool) {
 	for i := range 0x20 {
 		t[i] = true
@@ -349,29 +472,52 @@ var needsJSONEscape = func() (t [256]bool) {
 }()
 
 // writeJSONString writes a JSON-escaped string.
-// SECURITY: Also escapes HTML special characters (<, >, &) to prevent
-// XSS attacks when logs are rendered in HTML contexts (e.g., log viewers).
+// SECURITY: Also escapes HTML special characters (<, >, &),
+// to prevent XSS attacks when logs are rendered in HTML contexts (e.g., log viewers).
 func writeJSONString(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
+	writeJSONStringBody(buf, s)
+}
 
-	// Fast path: check if any character needs escaping.
-	// Bulk scan first to avoid byte-by-byte switch overhead for clean strings.
-	needsEscape := false
-	for i := 0; i < len(s); i++ {
-		if needsJSONEscape[s[i]] {
-			needsEscape = true
+// writeJSONStringBody writes the escaped content of s plus the CLOSING quote,
+// without the opening one — shared by writeJSONString and the compact-mode fused member writer,
+// whose prefix already emitted the opening quote.
+// SECURITY: Same HTML escaping as writeJSONString.
+func writeJSONStringBody(buf *bytes.Buffer, s string) {
+	// Fast path: bulk scan for bytes that need the slow path — the escape table,
+	// plus ANY non-ASCII byte (its UTF-8 validity is only decided in the slow path).
+	// Clean ASCII strings skip the per-byte switch.
+	i := 0
+	for ; i < len(s); i++ {
+		if needsJSONEscape[s[i]] || s[i] >= 0x80 {
 			break
 		}
 	}
-	if !needsEscape {
+	if i == len(s) {
 		buf.WriteString(s)
 		buf.WriteByte('"')
 		return
 	}
+	if i > 0 {
+		buf.WriteString(s[:i]) // clean ASCII prefix written in bulk
+	}
 
-	// Slow path: byte-by-byte escaping
-	for i := 0; i < len(s); i++ {
+	// Slow path: byte-by-byte escaping, rune-aware above 0x7F.
+	// Invalid UTF-8 bytes become � (matching encoding/json)
+	// so the line stays valid JSON for strict consumers;
+	// valid multibyte runes pass through as-is.
+	for i < len(s) {
 		c := s[i]
+		if c >= 0x80 {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				buf.WriteString("\\ufffd")
+			} else {
+				buf.WriteString(s[i : i+size])
+			}
+			i += size
+			continue
+		}
 		switch c {
 		case '"':
 			buf.WriteString(`\"`)
@@ -401,13 +547,14 @@ func writeJSONString(buf *bytes.Buffer, s string) {
 				buf.WriteByte(c)
 			}
 		}
+		i++
 	}
 	buf.WriteByte('"')
 }
 
-// formatJSONStandardInto encodes entry with the standard library encoder into
-// dst (which must be empty on entry), using a pooled encoder+buffer pair and
-// copying the encoded bytes over — no intermediate string allocation.
+// formatJSONStandardInto encodes entry with the standard library encoder,
+// writing into dst (which must be empty on entry) via a pooled encoder+buffer pair,
+// and copies the encoded bytes over — no intermediate string allocation.
 func formatJSONStandardInto(dst *bytes.Buffer, entry map[string]any, opts *JSONOptions) {
 	// Use pooled encoder (includes buffer) for better performance
 	pe := jsonEncoderPool.Get().(*pooledEncoder)
@@ -430,9 +577,27 @@ func formatJSONStandardInto(dst *bytes.Buffer, entry map[string]any, opts *JSONO
 		pe.enc.SetIndent("", "") // Reset indent for non-pretty mode
 	}
 
-	if err := pe.enc.Encode(entry); err != nil {
+	// SEC-003: a field value's MarshalJSON may panic;
+	// encoding/json does not recover marshaler panics.
+	// Contain it here so the entry degrades to the error fallback below,
+	// instead of unwinding into logCoreWithDepth's recover —
+	// which would drop the entry and, for a Fatal log, skip handleFatal,
+	// so the process would not exit.
+	encodeErr := func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("json encode panic: %v", r)
+			}
+		}()
+		return pe.enc.Encode(entry)
+	}()
+	if encodeErr != nil {
 		dst.Reset()
-		fmt.Fprintf(dst, `{"error":"json marshal failed: %v"}`, err)
+		// The error text is attacker-influenced (a custom MarshalJSON can return quotes and newlines);
+		// escape it so the fallback stays valid JSON and cannot forge extra log lines.
+		dst.WriteString(`{"error":`)
+		writeJSONString(dst, "json marshal failed: "+encodeErr.Error())
+		dst.WriteByte('}')
 		return
 	}
 

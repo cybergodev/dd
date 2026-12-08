@@ -3,6 +3,7 @@ package internal
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -275,7 +276,7 @@ func TestWriteJSONStringEscapes(t *testing.T) {
 		{"less than (XSS)", "<script>", `"\u003cscript\u003e"`},
 		{"ampersand (entity injection)", "a&b", `"a\u0026b"`},
 		{"control char", "a\x01b", `"a\u0001b"`},
-		{"DEL passes through raw", "a\x7fb", "\"ab\""},
+		{"DEL passes through raw", "a\x7fb", "\"a\x7fb\""},
 		{"multi-byte UTF-8 passes through", "日本語", `"日本語"`},
 		{"empty string", "", `""`},
 	}
@@ -310,5 +311,64 @@ newlines`,
 newlines`
 	if jsonData["message"] != expected {
 		t.Error("Message with special characters not preserved correctly")
+	}
+}
+
+// TestJSONFloatFormatAndExponentCleanup pins the encoding/json float parity
+// helpers: the verb thresholds and the e-0X → e-X exponent rewrite (M-18).
+func TestJSONFloatFormatAndExponentCleanup(t *testing.T) {
+	t.Run("jsonFloatFormat verb thresholds", func(t *testing.T) {
+		tests := []struct {
+			abs  float64
+			want byte
+		}{
+			{0, 'f'},
+			{1e-6, 'f'},   // boundary: >= 1e-6 uses 'f'
+			{9.9e-7, 'e'}, // < 1e-6 uses 'e'
+			{1e21, 'e'},   // boundary: >= 1e21 uses 'e'
+			{1e20, 'f'},
+			{42.5, 'f'},
+		}
+		for _, tt := range tests {
+			if got := jsonFloatFormat(tt.abs); got != tt.want {
+				t.Errorf("jsonFloatFormat(%v) = %q, want %q", tt.abs, got, tt.want)
+			}
+		}
+	})
+
+	t.Run("cleanJSONExponent rewrites only trailing e-0X", func(t *testing.T) {
+		tests := []struct {
+			in  string
+			out string
+		}{
+			{"1e-07", "1e-7"},
+			{"1.5e-09", "1.5e-9"},
+			{"1e-7", "1e-7"},   // already short: untouched
+			{"1e+07", "1e+07"}, // plus form: untouched (strconv never emits it)
+			{"1234", "1234"},   // no exponent
+			{"2e-10", "2e-10"}, // e-10: two-digit exponent, not e-0X
+		}
+		for _, tt := range tests {
+			if got := string(cleanJSONExponent([]byte(tt.in))); got != tt.out {
+				t.Errorf("cleanJSONExponent(%q) = %q, want %q", tt.in, got, tt.out)
+			}
+		}
+	})
+}
+
+// TestFormatJSONNonFiniteFloats pins NaN/±Inf rendering as null on the JSON
+// path instead of invalid JSON tokens (C-5).
+func TestFormatJSONNonFiniteFloats(t *testing.T) {
+	nonFinite := []float64{math.NaN(), math.Inf(1), math.Inf(-1)}
+	for _, f := range nonFinite {
+		result := FormatJSON(map[string]any{"message": "nonfinite", "v": f}, nil)
+		var jsonData map[string]any
+		if err := json.Unmarshal([]byte(result), &jsonData); err != nil {
+			t.Errorf("FormatJSON(%v) is not valid JSON: %v (%q)", f, err, result)
+			continue
+		}
+		if v := jsonData["v"]; v != nil {
+			t.Errorf("non-finite %v rendered as %v, want null", f, v)
+		}
 	}
 }

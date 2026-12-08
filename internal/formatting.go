@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"runtime"
 	"strconv"
 	"strings"
@@ -18,9 +19,8 @@ var defaultJSONOptions = &JSONOptions{
 	Indent:      DefaultJSONIndent,
 }
 
-// ddPackagePrefix stores the dynamically detected package path prefix.
-// This allows the logger to work correctly when the package is forked
-// or the module path is changed.
+// ddPackagePrefix stores the dynamically detected package path prefix,
+// so the logger keeps working when the package is forked or the module path changes.
 var (
 	ddPackagePrefix     string
 	ddPackagePrefixOnce sync.Once
@@ -29,8 +29,7 @@ var (
 // getDDPackagePrefix returns the package path prefix for the dd package.
 // It uses runtime.Caller(0) to get the fully qualified function name,
 // then extracts the module path by finding the "/internal." boundary.
-// This is more robust than file-path-based detection which could match
-// unrelated directories named "dd".
+// More robust than file-path-based detection, which could match unrelated directories named "dd".
 func getDDPackagePrefix() string {
 	ddPackagePrefixOnce.Do(func() {
 		// runtime.Caller(0) returns the function name of the caller.
@@ -56,25 +55,25 @@ func getDDPackagePrefix() string {
 	return ddPackagePrefix
 }
 
-// DDPackagePrefix returns this module's package path prefix (for example
-// "github.com/cybergodev/dd"), detected at runtime so callers that must skip
-// their own stack frames or files keep working when the module is forked or
-// the module path changes. Prefer this over hardcoding the import path.
+// DDPackagePrefix returns this module's package path prefix,
+// for example "github.com/cybergodev/dd",
+// detected at runtime so forked or renamed modules keep working.
+// Prefer this over hardcoding the import path.
 func DDPackagePrefix() string {
 	return getDDPackagePrefix()
 }
 
-// lineBufferPool pools the bytes.Buffer objects that carry one fully
-// formatted log line from the formatter to the writers. The formatter fills a
-// pooled buffer and hands ownership to the caller (FormatWithMessageBytes),
-// so the write path emits the bytes directly — the previous design returned a
-// string per line (bytes.Buffer.String) and writeMessage then copied that
-// string into a second pooled buffer for the trailing newline; pprof showed
-// the String copy alone was ~65% of allocation volume on the logging hot path.
+// lineBufferPool pools the bytes.Buffer objects that carry one fully formatted log line,
+// from the formatter to the writers.
+// The formatter fills a pooled buffer and hands ownership to the caller (FormatWithMessageBytes),
+// so the write path emits the bytes directly —
+// the previous design returned a string per line (bytes.Buffer.String)
+// and writeMessage then copied that string into a second pooled buffer for the trailing newline;
+// pprof showed the String copy alone was ~65% of allocation volume on the logging hot path.
 // Initial capacity of 2048 bytes covers most common log messages:
 // base (~80) + timestamp (~35) + caller (~50) + message (~500) + 10 fields (~400) + safety margin
-// SECURITY: Uses bytes.Buffer instead of strings.Builder to allow proper
-// zeroing of sensitive data before returning to pool (see PutLineBuffer).
+// SECURITY: Uses bytes.Buffer (not strings.Builder)
+// so pooled contents can be zeroed (see PutLineBuffer).
 var lineBufferPool = sync.Pool{
 	New: func() any {
 		buf := &bytes.Buffer{}
@@ -84,13 +83,16 @@ var lineBufferPool = sync.Pool{
 }
 
 // maxLineBufferCap bounds the capacity of buffers kept in lineBufferPool.
-// Buffers that had to grow beyond this (very large log lines) are dropped on
-// return and left for GC, limiting sensitive-data retention in pooled memory
-// (same policy the former per-format pools used).
+// Buffers that had to grow beyond this (very large log lines) are dropped on return and left for GC,
+// limiting sensitive-data retention in pooled memory.
 const maxLineBufferCap = 4 * 1024
 
-// GetLineBuffer returns an empty buffer from the line pool for formatting one
-// log line. Pair every Get with exactly one PutLineBuffer.
+// maxArgsBuilderCap bounds the capacity of buffers kept in argsBuilderPool (same retention rationale as maxLineBufferCap;
+// sized for the shorter joined-arguments strings that pool builds).
+const maxArgsBuilderCap = 1024
+
+// GetLineBuffer returns an empty buffer from the line pool for formatting one log line.
+// Pair every Get with exactly one PutLineBuffer.
 func GetLineBuffer() *bytes.Buffer {
 	buf := lineBufferPool.Get().(*bytes.Buffer)
 	buf.Reset() // defensive: PutLineBuffer already resets, this guards misuse
@@ -98,8 +100,8 @@ func GetLineBuffer() *bytes.Buffer {
 }
 
 // PutLineBuffer zeroes a line buffer's contents and returns it to the pool.
-// Ownership of a buffer returned by FormatWithMessageBytes ends here; callers
-// must pass every such buffer to PutLineBuffer exactly once, on every path.
+// Ownership of a buffer returned by FormatWithMessageBytes ends here;
+// callers must pass every such buffer to PutLineBuffer exactly once, on every path.
 func PutLineBuffer(buf *bytes.Buffer) {
 	if buf == nil {
 		return
@@ -112,11 +114,10 @@ func PutLineBuffer(buf *bytes.Buffer) {
 	lineBufferPool.Put(buf)
 }
 
-// argsBuilderPool pools bytes.Buffer objects for argument concatenation
-// to reduce memory allocations when formatting multiple arguments.
-// Increased from 256 to 512 to reduce grow() overhead in hot path
-// SECURITY: Uses bytes.Buffer instead of strings.Builder to allow proper
-// zeroing of sensitive data before returning to pool.
+// argsBuilderPool pools bytes.Buffer objects for argument concatenation,
+// reducing allocations when formatting multiple arguments.
+// Capacity 512 (raised from 256) reduces grow() overhead on the hot path.
+// SECURITY: bytes.Buffer (not strings.Builder), so pooled contents can be zeroed.
 var argsBuilderPool = sync.Pool{
 	New: func() any {
 		buf := &bytes.Buffer{}
@@ -136,23 +137,18 @@ var paddedLevelStrings = [5]string{
 	" FATAL", // LevelFatal = 4
 }
 
-// CallerHint memoizes, per capture anchor, the index of the first user
-// (non-dd) frame in a captured stack. The anchor (the first recorded frame
-// below user code) and the offset are constant for a given build and entry
-// site, so a hint stays valid for the logger's lifetime.
-//
-// Knowing the offset up front lets the steady-state path capture only
-// offset+1 stack frames — runtime.Callers stops when the buffer is full, and
-// unwinding frames scales the pcvalue/findfunc work linearly with frames
-// walked, which pprof showed was the dominant CPU cost of every log call
-// (76% of SimpleLogging when the capture sat deep in the formatter).
+// CallerHint memoizes the index of the first user (non-dd) frame,
+// per capture anchor; both values are constant for a given build and entry site.
+// Knowing the offset lets the steady-state path capture only offset+1 frames —
+// unwinding was the dominant CPU cost of every log call;
+// pprof showed 76% of SimpleLogging when the capture sat deep in the formatter.
 type CallerHint struct {
 	AnchorPC uintptr
 	Offset   int
 }
 
-// jsonEntryMapPool pools map[string]any objects for JSON formatting
-// to reduce memory allocations during high-frequency JSON logging.
+// jsonEntryMapPool pools map[string]any objects for JSON formatting,
+// reducing allocations during high-frequency JSON logging.
 var jsonEntryMapPool = sync.Pool{
 	New: func() any {
 		m := make(map[string]any, 10) // increased from 8 for typical log entries
@@ -160,8 +156,8 @@ var jsonEntryMapPool = sync.Pool{
 	},
 }
 
-// jsonFieldsMapPool pools map[string]any objects for JSON fields
-// to reduce memory allocations when logging with structured fields.
+// jsonFieldsMapPool pools map[string]any objects for JSON fields,
+// reducing allocations when logging with structured fields.
 var jsonFieldsMapPool = sync.Pool{
 	New: func() any {
 		m := make(map[string]any, 6) // increased from 4 for typical field counts
@@ -181,10 +177,9 @@ type cachedTimeEntry struct {
 type timeCache struct {
 	current    atomic.Pointer[cachedTimeEntry] // Atomic pointer to current cache entry
 	timeFormat string                          // Time format string (immutable after creation)
-	// subSecond is true when the format renders sub-second precision (e.g.
-	// "15:04:05.000"). The cache is keyed by whole seconds, so it must be
-	// bypassed for such formats — otherwise every entry logged within one
-	// second reused the first call's fractional digits (stale timestamps).
+	// subSecond is true when the format renders sub-second precision (e.g. "15:04:05.000").
+	// The cache is keyed by whole seconds, so it must be bypassed for such formats —
+	// otherwise entries in that second reused the first call's fractional digits (stale timestamps).
 	subSecond bool
 }
 
@@ -199,26 +194,24 @@ func newTimeCache(timeFormat string) *timeCache {
 	return tc
 }
 
-// formatHasSubSecond reports whether layout renders sub-second precision, by
-// comparing the rendering of two times that differ only below the second mark.
-// Behavior-based detection stays correct for any fractional-second layout
-// (".000", ".999999", ",000", ...) without parsing the layout grammar.
+// formatHasSubSecond reports whether layout renders sub-second precision,
+// by comparing the rendering of two times that differ only below the second mark.
+// Behavior-based detection stays correct for any fractional-second layout (".000", ".999999",
+// ",000", ...), without parsing the layout grammar.
 func formatHasSubSecond(layout string) bool {
 	base := time.Date(2006, 1, 2, 15, 4, 5, 0, time.UTC)
 	frac := time.Date(2006, 1, 2, 15, 4, 5, 500000000, time.UTC)
 	return base.Format(layout) != frac.Format(layout)
 }
 
-// getFormattedTime returns the formatted current time.
-// Uses lock-free atomic operations for better concurrency performance.
-// Cache hit path is completely lock-free with no mutex contention.
-// SECURITY: Uses Compare-And-Swap to ensure atomic updates and prevent
-// race conditions that could cause inconsistent timestamp formatting.
+// getFormattedTime returns the formatted current time via lock-free atomic reads.
+// The cache-hit path has no mutex contention.
+// SECURITY: Compare-And-Swap prevents races that would format the same second inconsistently.
 func (tc *timeCache) getFormattedTime() string {
 	now := time.Now()
 
-	// Sub-second formats must not use the per-second cache: the cached string
-	// would freeze the fractional digits for the whole second.
+	// Sub-second formats must not use the per-second cache:
+	// the cached string would freeze the fractional digits for the whole second.
 	if tc.subSecond {
 		return now.Format(tc.timeFormat)
 	}
@@ -232,18 +225,16 @@ func (tc *timeCache) getFormattedTime() string {
 	}
 
 	// Slow path: format time and atomically swap
-	// SECURITY: Use CAS loop to ensure only one goroutine updates the cache
-	// This prevents race conditions where multiple goroutines format the same second
-	// with slightly different nanosecond offsets
+	// SECURITY: the CAS loop ensures only one goroutine updates the cache,
+	// preventing races where goroutines format the same second with different nanosecond offsets
 	formatted := now.Format(tc.timeFormat)
 	newEntry := &cachedTimeEntry{
 		sec:       currentSec,
 		formatted: formatted,
 	}
 
-	// CAS loop: only update if cache is still stale
-	// This ensures atomic updates without mutex contention
-	// SECURITY: Limit retries to prevent theoretical infinite loop
+	// CAS loop: only update if the cache is still stale, atomically and without mutex contention.
+	// SECURITY: Limit retries to prevent theoretical infinite loop.
 	const maxCASRetries = 100
 	for i := 0; i < maxCASRetries; i++ {
 		oldEntry := tc.current.Load()
@@ -269,7 +260,7 @@ func (tc *timeCache) getFormattedTime() string {
 }
 
 // FormatterConfig holds the configuration for creating a MessageFormatter.
-// This is used to pass configuration from the root package without importing it.
+// It carries configuration from the root package without importing it.
 type FormatterConfig struct {
 	Format        LogFormat
 	TimeFormat    string
@@ -295,9 +286,8 @@ type MessageFormatter struct {
 	cachedFieldNames *JSONFieldNames
 	// Time cache for reducing time formatting overhead
 	timeCache *timeCache
-	// Learned anchor→offset hint for resolveDynamicCaller's short capture
-	// (the formatter-position resolver; entry methods use the fixed-skip
-	// CaptureEntryCaller instead)
+	// Learned anchor→offset hint for resolveDynamicCaller's short capture (the formatter-position resolver;
+	// entry methods use EntryCaller, the fixed-skip resolver, instead)
 	callerHint atomic.Pointer[CallerHint]
 }
 
@@ -331,10 +321,9 @@ func NewMessageFormatter(config *FormatterConfig) *MessageFormatter {
 	return mf
 }
 
-// FormatArgsToString converts arguments to a single string for filtering.
-// Complex types (slices, maps, structs) are formatted as JSON for better readability.
-// Uses pooled bytes.Buffer to reduce allocations.
-// SECURITY: Zeroes buffer contents before returning to pool.
+// FormatArgsToString converts arguments to a single space-joined string for filtering;
+// complex types (slices, maps, structs) are formatted as JSON.
+// SECURITY: the pooled buffer is zeroed before returning to the pool.
 func (f *MessageFormatter) FormatArgsToString(args ...any) string {
 	if len(args) == 0 {
 		return ""
@@ -349,7 +338,7 @@ func (f *MessageFormatter) FormatArgsToString(args ...any) string {
 
 	// SECURITY: Zero buffer contents before returning to pool
 	defer func() {
-		if buf.Cap() > 1024 {
+		if buf.Cap() > maxArgsBuilderCap {
 			// Don't return large buffers to pool - let GC collect them
 			// This prevents sensitive data retention in pooled memory
 			return
@@ -408,8 +397,9 @@ func (f *MessageFormatter) formatArgToString(arg any) string {
 	case time.Time:
 		return val.Format(time.RFC3339)
 	case error:
-		// SEC-003: user-controlled Error method; FormatArgsToString is called
-		// before logCoreWithDepth's recover, so the call must be panic-safe.
+		// SEC-003: user-controlled Error method;
+		// FormatArgsToString is called before logCoreWithDepth's recover,
+		// so the call must be panic-safe.
 		return SafeErrorString(val)
 	case fmt.Stringer:
 		// SEC-003: user-controlled String method, same rationale as error above.
@@ -428,9 +418,8 @@ func (f *MessageFormatter) formatArgToString(arg any) string {
 
 // FormatWithMessage formats a complete log message with level, caller, and fields.
 func (f *MessageFormatter) FormatWithMessage(level LogLevel, callerDepth int, message string, fields []Field) string {
-	// Resolve the caller from this method's own stack position (legacy
-	// formatter-position capture; the logger's hot path resolves at its entry
-	// sites instead and calls FormatWithMessageBytes directly).
+	// Resolve the caller from this method's own stack position (fallback capture;
+	// the logger's hot path resolves at its entry sites and calls FormatWithMessageBytes directly).
 	var caller string
 	if f.dynamicCaller {
 		caller = f.resolveDynamicCaller(callerDepth)
@@ -441,13 +430,11 @@ func (f *MessageFormatter) FormatWithMessage(level LogLevel, callerDepth int, me
 	return s
 }
 
-// FormatWithMessageBytes is FormatWithMessage returning the formatted line in
-// a pooled buffer instead of a string, so the write path can emit the bytes
-// directly without materializing a one-off string copy per log line.
-// The caller must already have resolved the caller string (empty when caller
-// reporting is disabled); use EntryCaller at the logging entry site.
-// Ownership of the returned buffer passes to the caller, which must release
-// it with PutLineBuffer exactly once (on every path).
+// FormatWithMessageBytes is FormatWithMessage returning the formatted line in a pooled buffer,
+// not a string, so the write path emits the bytes directly without a per-line string copy.
+// The caller must already have resolved the caller string (empty when caller reporting is disabled;
+// use EntryCaller at the logging entry site). Ownership passes to the caller,
+// which must release the buffer with PutLineBuffer exactly once on every path.
 func (f *MessageFormatter) FormatWithMessageBytes(level LogLevel, caller string, message string, fields []Field) *bytes.Buffer {
 	buf := GetLineBuffer()
 	switch f.format {
@@ -459,16 +446,51 @@ func (f *MessageFormatter) FormatWithMessageBytes(level LogLevel, caller string,
 	return buf
 }
 
+// FormatFastWithMessageBytes is the allocation-lean twin of FormatWithMessageBytes for the logger's no-hooks pipeline.
+// Output is byte-identical. ESCAPE-HYGIENE: this method's message/caller parameters are leak-free —
+// the text and direct-JSON writers only copy bytes into buf,
+// and the map-based fallback runs on strings.Clone'd copies, so its own summary never leaks them.
+// That lets callers pass stack-resident strings (and a stack-resident variadic fields slice) without forcing them to the heap;
+// storing the caller's message into the fallback's heap map directly would mark the caller's whole log entry —
+// fields slice included — as escaping.
+// A leaked string costs nothing (built strings are heap-resident, constants are static),
+// so the clones are pure bookkeeping.
+func (f *MessageFormatter) FormatFastWithMessageBytes(level LogLevel, caller string, message string, fields []Field) *bytes.Buffer {
+	buf := GetLineBuffer()
+	if f.format != LogFormatJSON {
+		f.formatTextInto(buf, level, caller, message, fields)
+		return buf
+	}
+
+	// Fast path: direct buffer writing, avoiding the map allocation entirely.
+	// Same conditions as formatJSONInto; see its doc comment.
+	fieldNames := f.getJSONFieldNames()
+	if (!f.jsonOpts.PrettyPrint && allFieldsAreSimple(fields)) ||
+		(f.jsonOpts.PrettyPrint && allFieldsAreScalars(fields)) {
+		if f.formatJSONDirectInto(buf, level, caller, message, fields, fieldNames) {
+			return buf
+		}
+		buf.Reset() // fast path bailed out mid-line; rebuild via the map path
+	}
+
+	f.formatJSONMapInto(buf, level, strings.Clone(caller), strings.Clone(message), fields)
+	return buf
+}
+
 // formatTextInto writes the text-format log line for one entry into buf,
 // which must be empty (fresh from GetLineBuffer).
+// The message is written verbatim — control characters are NOT escaped, so a
+// newline in the message yields a multi-line text entry. Text format targets
+// human/console reading; use LogFormatJSON for strict line-oriented outputs
+// (its encoder escapes all control characters, keeping one entry per line).
 func (f *MessageFormatter) formatTextInto(buf *bytes.Buffer, level LogLevel, caller string, message string, fields []Field) {
 	// Pre-calculate capacity to reduce memory allocations
 	// Base: timestamp (~35) + level (7) + brackets (2) + caller (~30) + message + fields
 	estimatedLen := 64 + len(message) + len(fields)*EstimatedFieldSize
-	// Grow if needed. Grow(n) only guarantees capacity for n more bytes beyond
-	// the current length (0 here), so the argument is the full estimate — the
-	// former `estimatedLen - buf.Cap()` arithmetic under-grew and left the
-	// buffer at its pool capacity (2048), defeating the single-allocation intent.
+	// Grow if needed.
+	// Grow(n) only guarantees capacity for n more bytes beyond the current length (0 here),
+	// so the argument is the full estimate, not a delta against the current capacity;
+	// a delta would under-grow the buffer and defeat the single-allocation intent.
 	if buf.Cap() < estimatedLen {
 		buf.Grow(estimatedLen)
 	}
@@ -521,7 +543,7 @@ func (f *MessageFormatter) formatTextInto(buf *bytes.Buffer, level LogLevel, cal
 			buf.WriteByte(' ')
 			buf.WriteString(field.Key)
 			buf.WriteByte('=')
-			formatFieldValueBytes(buf, field.Value)
+			formatFieldBytes(buf, field)
 		}
 	}
 }
@@ -533,9 +555,9 @@ func (f *MessageFormatter) formatJSONInto(buf *bytes.Buffer, level LogLevel, cal
 
 	// Fast path: direct buffer writing, avoiding the map allocation entirely.
 	// Compact mode accepts every "simple" value the direct writer renders;
-	// pretty mode additionally requires scalar values, because nested
-	// arrays/objects would need pretty indentation, which only the
-	// encoding/json fallback below produces.
+	// pretty mode additionally requires scalar values,
+	// because nested arrays/objects would need pretty indentation,
+	// which only the encoding/json fallback below produces.
 	if (!f.jsonOpts.PrettyPrint && allFieldsAreSimple(fields)) ||
 		(f.jsonOpts.PrettyPrint && allFieldsAreScalars(fields)) {
 		if f.formatJSONDirectInto(buf, level, caller, message, fields, fieldNames) {
@@ -544,7 +566,18 @@ func (f *MessageFormatter) formatJSONInto(buf *bytes.Buffer, level LogLevel, cal
 		buf.Reset() // fast path bailed out mid-line; rebuild via the map path
 	}
 
-	// Slow path: use map-based approach for complex types or pretty print.
+	// Slow path: map-based approach for complex types or pretty print
+	f.formatJSONMapInto(buf, level, caller, message, fields)
+}
+
+// formatJSONMapInto is the map-based JSON fallback for complex field types,
+// and for pretty-printed entries with nested containers:
+// the entry is built in pooled maps and encoded via encoding/json.
+// Its message/caller/fields parameters leak into the constructed heap maps —
+// callers that must keep their own data stack-resident pass copies (see FormatFastWithMessageBytes).
+func (f *MessageFormatter) formatJSONMapInto(buf *bytes.Buffer, level LogLevel, caller string, message string, fields []Field) {
+	fieldNames := f.getJSONFieldNames()
+
 	// Use pooled entry map for better performance.
 	entryPtr := jsonEntryMapPool.Get().(*map[string]any)
 	entry := *entryPtr
@@ -579,7 +612,26 @@ func (f *MessageFormatter) formatJSONInto(buf *bytes.Buffer, level LogLevel, cal
 		fieldsMap := *fieldsMapPtr
 		clear(fieldsMap)
 		for _, field := range fields {
-			fieldsMap[field.Key] = field.Value
+			if field.Key == "" {
+				continue // match the text and direct-JSON paths: empty keys are dropped
+			}
+			v := field.Get()
+			// Normalize top-level values the two paths otherwise encode differently:
+			// encoding/json writes a bare float64 Duration as a nanosecond count and rejects NaN/±Inf outright,
+			// while the direct writer renders Duration.String() and null.
+			switch n := v.(type) {
+			case float64:
+				if math.IsNaN(n) || math.IsInf(n, 0) {
+					v = nil
+				}
+			case float32:
+				if math.IsNaN(float64(n)) || math.IsInf(float64(n), 0) {
+					v = nil
+				}
+			case time.Duration:
+				v = n.String()
+			}
+			fieldsMap[field.Key] = v
 		}
 		entry[fieldNames.Fields] = fieldsMap
 	}
@@ -607,43 +659,29 @@ func (f *MessageFormatter) formatJSONInto(buf *bytes.Buffer, level LogLevel, cal
 	jsonEntryMapPool.Put(entryPtr)
 }
 
-// allFieldsAreScalars reports whether every field value is a scalar the
-// pretty direct writer can render (see isScalarJSONValue).
+// allFieldsAreScalars reports whether every field renders as a single JSON token (string/number/bool/null;
+// typed kinds always do), so the pretty direct writer can emit them inline without recursion.
 func allFieldsAreScalars(fields []Field) bool {
 	for _, field := range fields {
-		if !isScalarJSONValue(field.Value) {
+		if !fieldIsScalarJSON(field) {
 			return false
 		}
 	}
 	return true
-}
-
-// isScalarJSONValue returns true for values that render as a single JSON
-// token (string/number/bool/null), so a pretty printer can emit them inline
-// without recursion. time.Time and time.Duration render as strings.
-func isScalarJSONValue(v any) bool {
-	switch v.(type) {
-	case string, int, int64, int32, int16, int8,
-		uint, uint64, uint32, uint16, uint8,
-		float64, float32, bool, nil,
-		time.Time, time.Duration:
-		return true
-	}
-	return false
 }
 
 // allFieldsAreSimple checks if all field values can be written by the fast JSON path.
 // Complex types (structs, maps, slices of interfaces) require the map-based approach.
 func allFieldsAreSimple(fields []Field) bool {
 	for _, field := range fields {
-		if !isSimpleJSONValue(field.Value) {
+		if !fieldIsSimpleJSON(field) {
 			return false
 		}
 	}
 	return true
 }
 
-// isSimpleJSONValue returns true if the value can be written directly to JSON
+// isSimpleJSONValue returns true if the value can be written directly to JSON,
 // without going through the map-based encoding/json path.
 func isSimpleJSONValue(v any) bool {
 	switch v.(type) {
@@ -659,23 +697,99 @@ func isSimpleJSONValue(v any) bool {
 	}
 }
 
-// formatJSONDirectInto writes JSON directly into buf without creating maps,
-// in compact form or — when PrettyPrint is enabled — with encoding/json-style
-// indentation. Returns true on success, or false if the map-based fallback is
-// needed (buf then holds a partial line the caller must Reset before the
-// fallback).
+// formatJSONDirectInto writes JSON directly into buf without creating maps, in compact form or —
+// when PrettyPrint is enabled — with encoding/json-style indentation. Returns true on success,
+// or false if the map-based fallback is needed (buf then holds a partial line the caller must Reset before the fallback).
 //
-// Pretty output matches the shape encoding/json produces for the same entry
-// (newline + indent nesting, ": " after keys) but with a deterministic key
-// order (timestamp, level, caller, message, fields) instead of the map path's
-// randomized iteration order. Scalar values are formatted by the same writers
-// as the compact fast path, so the two paths stay byte-consistent.
+// Output matches the shape encoding/json produces for the same entry (newline + indent nesting, ":
+// " after keys) but with a deterministic key order (timestamp, level, caller, message,
+// fields) instead of the map path's alphabetically sorted keys (encoding/json sorts map keys).
+// Scalar values are formatted by the same writers as the compact fast path,
+// so the two paths stay byte-consistent.
 //
-// Implemented with plain helper calls rather than closures on purpose: the
-// compact path is the JSON logging hot path, and calls through closure values
-// cannot be inlined (measured as a ~30% JSON-path regression).
+// Implemented with plain helper calls rather than closures on purpose:
+// the compact path is the JSON logging hot path,
+// and calls through closure values cannot be inlined (measured as a ~30% JSON-path regression).
 func (f *MessageFormatter) formatJSONDirectInto(buf *bytes.Buffer, level LogLevel, caller string, message string, fields []Field, fieldNames *JSONFieldNames) bool {
-	pretty := f.jsonOpts.PrettyPrint
+	if f.jsonOpts.PrettyPrint {
+		return f.formatJSONDirectPrettyInto(buf, level, caller, message, fields, fieldNames)
+	}
+	return f.formatJSONDirectCompactInto(buf, level, caller, message, fields, fieldNames)
+}
+
+// formatJSONDirectCompactInto is the compact-mode branch of formatJSONDirectInto (see its doc comment above).
+// Each member fuses its separator,
+// quotes and colon into three buffer calls where the unfused sequence used five to seven —
+// measurable on the JSON hot path, where a line is assembled from many small writes.
+// Output is byte-identical to the shared sequence it replaces.
+func (f *MessageFormatter) formatJSONDirectCompactInto(buf *bytes.Buffer, level LogLevel, caller string, message string, fields []Field, fieldNames *JSONFieldNames) bool {
+	first := true
+	// Write timestamp
+	if f.includeTime {
+		writeCompactMemberPrefix(buf, fieldNames.Timestamp, first, true)
+		writeJSONStringBody(buf, f.timeCache.getFormattedTime())
+		first = false
+	}
+
+	// Write level
+	if f.includeLevel {
+		writeCompactMemberPrefix(buf, fieldNames.Level, first, true)
+		writeJSONStringBody(buf, level.String())
+		first = false
+	}
+
+	// Write caller
+	if caller != "" {
+		writeCompactMemberPrefix(buf, fieldNames.Caller, first, true)
+		writeJSONStringBody(buf, caller)
+		first = false
+	}
+
+	// Write message
+	writeCompactMemberPrefix(buf, fieldNames.Message, first, true)
+	writeJSONStringBody(buf, message)
+	first = false
+
+	// Write fields
+	if len(fields) > 0 {
+		writeCompactMemberPrefix(buf, fieldNames.Fields, first, false)
+		buf.WriteByte('{')
+		fieldFirst := true
+		for i, field := range fields {
+			if field.Key == "" {
+				continue
+			}
+			// Last-wins on duplicate keys, matching the map-based path:
+			// emitting both would produce duplicate JSON members ({"k":1,"k":2}).
+			if hasLaterFieldKey(fields, i+1, field.Key) {
+				continue
+			}
+			// The inner object opener `{"fields":{` already wrote the brace:
+			// the first field key opens with just a quote, later ones with a comma.
+			// Field values are complete tokens (writeJSONValueFast supplies its own quotes),
+			// so their prefixes end at the colon.
+			if fieldFirst {
+				buf.WriteString(`"`)
+				buf.WriteString(field.Key)
+				buf.WriteString(`":`)
+				fieldFirst = false
+			} else {
+				writeCompactMemberPrefix(buf, field.Key, false, false)
+			}
+			if !writeJSONFieldFast(buf, field) {
+				return false // Need fallback for complex type
+			}
+		}
+		buf.WriteByte('}')
+	}
+
+	buf.WriteByte('}')
+	return true
+}
+
+// formatJSONDirectPrettyInto is the pretty-mode branch of formatJSONDirectInto (see its doc comment above);
+// unchanged from the original shared implementation it was extracted from.
+func (f *MessageFormatter) formatJSONDirectPrettyInto(buf *bytes.Buffer, level LogLevel, caller string, message string, fields []Field, fieldNames *JSONFieldNames) bool {
 	indent := f.jsonOpts.Indent
 
 	buf.WriteByte('{')
@@ -683,66 +797,98 @@ func (f *MessageFormatter) formatJSONDirectInto(buf *bytes.Buffer, level LogLeve
 	first := true
 	// Write timestamp
 	if f.includeTime {
-		first = jsonMemberSep(buf, pretty, indent, first, 1)
-		writeJSONMemberKey(buf, fieldNames.Timestamp, pretty)
+		first = jsonMemberSep(buf, true, indent, first, 1)
+		writeJSONMemberKey(buf, fieldNames.Timestamp, true)
 		writeJSONString(buf, f.timeCache.getFormattedTime())
 	}
 
 	// Write level
 	if f.includeLevel {
-		first = jsonMemberSep(buf, pretty, indent, first, 1)
-		writeJSONMemberKey(buf, fieldNames.Level, pretty)
+		first = jsonMemberSep(buf, true, indent, first, 1)
+		writeJSONMemberKey(buf, fieldNames.Level, true)
 		writeJSONString(buf, level.String())
 	}
 
 	// Write caller
 	if caller != "" {
-		first = jsonMemberSep(buf, pretty, indent, first, 1)
-		writeJSONMemberKey(buf, fieldNames.Caller, pretty)
+		first = jsonMemberSep(buf, true, indent, first, 1)
+		writeJSONMemberKey(buf, fieldNames.Caller, true)
 		writeJSONString(buf, caller)
 	}
 
 	// Write message
-	first = jsonMemberSep(buf, pretty, indent, first, 1)
-	writeJSONMemberKey(buf, fieldNames.Message, pretty)
+	first = jsonMemberSep(buf, true, indent, first, 1)
+	writeJSONMemberKey(buf, fieldNames.Message, true)
 	writeJSONString(buf, message)
 
 	// Write fields
 	if len(fields) > 0 {
-		// fields is the last entry member, so the separator state it returns
-		// is not needed — only the separator bytes it writes matter.
-		jsonMemberSep(buf, pretty, indent, first, 1)
+		// fields is the last entry member, so the separator state it returns is not needed —
+		// only the separator bytes it writes matter.
+		jsonMemberSep(buf, true, indent, first, 1)
 		writeJSONString(buf, fieldNames.Fields)
-		if pretty {
-			buf.WriteString(": {")
-		} else {
-			buf.WriteString(":{")
-		}
+		buf.WriteString(": {")
 		fieldFirst := true
-		for _, field := range fields {
+		for i, field := range fields {
 			if field.Key == "" {
 				continue
 			}
-			fieldFirst = jsonMemberSep(buf, pretty, indent, fieldFirst, 2)
-			writeJSONMemberKey(buf, field.Key, pretty)
-			if !writeJSONValueFast(buf, field.Value) {
+			// Last-wins on duplicate keys, matching the map-based path:
+			// emitting both would produce duplicate JSON members ({"k":1,"k":2}).
+			if hasLaterFieldKey(fields, i+1, field.Key) {
+				continue
+			}
+			fieldFirst = jsonMemberSep(buf, true, indent, fieldFirst, 2)
+			writeJSONMemberKey(buf, field.Key, true)
+			if !writeJSONFieldFast(buf, field) {
 				return false // Need fallback for complex type
 			}
 		}
 		if !fieldFirst {
-			jsonNl(buf, pretty, indent, 1) // non-empty object: closing brace on its own line
+			jsonNl(buf, true, indent, 1) // non-empty object: closing brace on its own line
 		}
 		buf.WriteByte('}')
 	}
 
-	jsonNl(buf, pretty, indent, 0)
+	jsonNl(buf, true, indent, 0)
 	buf.WriteByte('}')
 	return true
 }
 
-// jsonNl writes the pretty-mode newline+indent separator at the given nesting
-// depth (0 = entry object's closing brace, 1 = entry members, 2 = field
-// members); a no-op in compact mode.
+// writeCompactMemberPrefix writes the separator,
+// quoted key and colon that open a compact-mode JSON member: `{"key":` before the first member,
+// `,"key":` after it. quoteValue selects the ending:
+// true emits the string value's opening quote (`":"`) for content written via writeJSONStringBody (which closes the quote);
+// false leaves the bare colon for a complete token written by writeJSONValueFast (or nested `{` of the fields object).
+func writeCompactMemberPrefix(buf *bytes.Buffer, key string, first, quoteValue bool) {
+	if first {
+		buf.WriteString(`{"`)
+	} else {
+		buf.WriteString(`,"`)
+	}
+	buf.WriteString(key)
+	if quoteValue {
+		buf.WriteString(`":"`)
+	} else {
+		buf.WriteString(`":`)
+	}
+}
+
+// hasLaterFieldKey reports whether any field at index from onward carries key.
+// Used by the direct JSON writer for last-wins duplicate handling; fields slices are short,
+// so the linear scan beats allocating a set per entry.
+func hasLaterFieldKey(fields []Field, from int, key string) bool {
+	for i := from; i < len(fields); i++ {
+		if fields[i].Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// jsonNl writes the pretty-mode newline+indent separator;
+// depth 0 = the entry object's closing brace, 1 = entry members, 2 = field members.
+// A no-op in compact mode.
 func jsonNl(buf *bytes.Buffer, pretty bool, indent string, depth int) {
 	if !pretty {
 		return
@@ -753,9 +899,10 @@ func jsonNl(buf *bytes.Buffer, pretty bool, indent string, depth int) {
 	}
 }
 
-// jsonMemberSep writes the separator before an object member: nothing before
-// the first member in compact mode; in pretty mode every member (including
-// the first) starts on its own indented line, later ones after a comma.
+// jsonMemberSep writes the separator before an object member:
+// nothing before the first member in compact mode;
+// in pretty mode every member (including the first) starts on its own indented line,
+// later ones after a comma.
 // Returns the updated first-member state.
 func jsonMemberSep(buf *bytes.Buffer, pretty bool, indent string, first bool, depth int) bool {
 	if first {
@@ -794,20 +941,18 @@ func (f *MessageFormatter) getJSONOptions() *JSONOptions {
 	return f.jsonOpts
 }
 
-// FullPath reports whether caller strings use the full file path. Consumed
-// by the entry-dispatch caller capture (EntryCaller).
+// FullPath reports whether caller strings use the full file path.
+// Consumed by the entry-dispatch caller capture (EntryCaller).
 func (f *MessageFormatter) FullPath() bool {
 	return f.fullPath
 }
 
-// resolveDynamicCaller returns the formatted caller resolved from the
-// formatter's own stack position. It is retained for callers that format a
-// message without going through the logger's entry sites (FormatWithMessage,
+// resolveDynamicCaller returns the formatted caller resolved from the formatter's own stack position.
+// It is retained for callers that format a message without going through the logger's entry sites (FormatWithMessage,
 // and as the fallback for log-entry paths that did not capture a caller);
-// the logger's hot path uses EntryCaller instead, which captures the
-// stack from the entry dispatch functions — several frames closer to user
-// code, so the runtime.Callers unwind (the dominant per-entry CPU cost)
-// resolves the minimum number of frames.
+// the logger's hot path uses EntryCaller instead,
+// which captures the stack from the entry dispatch functions — several frames closer to user code,
+// so the runtime.Callers unwind (the dominant per-entry CPU cost) resolves the minimum number of frames.
 //
 // Steady-state path (anchor offset learned):
 //  1. One runtime.Callers capture of exactly offset+1 frames — the unwind cost
@@ -819,31 +964,40 @@ func (f *MessageFormatter) FullPath() bool {
 //  3. Index straight to the user-code frame's PC (no frame walking).
 //  4. Resolve that PC's file:line through the shared callerCache.
 //
-// Cold path (first call from an anchor, anchor changed, or a stack too shallow
-// to contain the user frame): full capture + walk, learn the hint, or fall
-// back to GetCaller(baseDepth) — preserving the exact previous behavior, so
-// correctness is never worse than before.
+// Cold path (first call from an anchor, anchor changed,
+// or a stack too shallow to contain the user frame): full capture + walk,
+// learn the hint, or fall back to GetCaller(baseDepth) —
+// preserving the exact previous behavior, so correctness is never worse than before.
 //
-// SECURITY: frame indexing is bounded by maxSafeOffset to prevent out-of-range
-// access; the hint is published race-free via atomic pointer.
+// SECURITY: frame indexing is bounded by maxSafeOffset to prevent out-of-range access;
+// the hint is published race-free via atomic pointer.
 func (f *MessageFormatter) resolveDynamicCaller(baseDepth int) string {
 	if baseDepth < 0 {
 		baseDepth = 0
 	}
 
-	// On-stack capture buffer: maxSafeOffset+1 slots cover every frame index
-	// the resolver can address (no pool traffic, no bounds risk).
+	// On-stack capture buffer:
+	// maxSafeOffset+1 slots cover every frame index the resolver can address (no pool traffic,
+	// no bounds risk).
 	var pcs [maxSafeOffset + 1]uintptr
 
 	// Hot path: capture only the frames the hint needs (offset+1, typically
 	// 4-5) instead of unwinding the full 32-frame window.
 	if hint := f.callerHint.Load(); hint != nil && hint.Offset <= maxSafeOffset {
 		need := hint.Offset + 1
-		// pcs[0] = the caller of FormatWithMessage (skip Callers,
-		// resolveDynamicCaller, FormatWithMessage). For the logger hot path
-		// this is logCoreWithDepth.
+		// pcs[0] is the first frame above the three skipped frames (Callers,
+		// resolveDynamicCaller, and its direct caller). Via ResolveCaller,
+		// the logger hot path, that caller is ResolveCaller,
+		// and pcs[0] is logCoreWithDepth;
+		// via FormatWithMessage it is that method's caller.
 		if n := runtime.Callers(3, pcs[:need]); n == need && pcs[0] == hint.AnchorPC {
-			return callerForPC(pcs[hint.Offset], f.fullPath)
+			if caller, ok := callerForPCValidated(pcs[hint.Offset], f.fullPath); ok {
+				return caller
+			}
+			// The anchored offset landed on a dd-internal frame:
+			// an entry path with a different depth warmed this anchor first —
+			// the "same anchor, different depth" poisoning described on EntryCaller.
+			// Fall through and re-learn instead of reporting library internals as the caller.
 		}
 		// Anchor changed or shallow stack: re-learn below.
 	}
@@ -860,26 +1014,25 @@ func (f *MessageFormatter) resolveDynamicCaller(baseDepth int) string {
 	return callerForPC(pcs[off], f.fullPath)
 }
 
-// entryCallerSkip is the fixed runtime.Callers skip that lands directly on
-// the first frame outside the dd module from the entry-dispatch capture
-// point. Logical stack at the capture:
+// entryCallerSkip is the fixed runtime.Callers skip;
+// it lands directly on the first frame outside the dd module,
+// at the entry-dispatch capture point. Logical stack at the capture:
 //
 //	Callers(0) EntryCaller(1) entry dispatch(2) entry method(3) user code(4)
 //
-// The count is stable across the compiler's inlining decisions: an inlined
-// function still reports as its own logical frame, and there is exactly one
-// library function (EntryCaller itself) between the dispatch and the
-// capture. A second wrapper layer is NOT stable — a tail-positioned wrapper
-// call that gets inlined can lose its logical frame entirely (observed
-// empirically) — so the dispatch functions must call EntryCaller DIRECTLY.
-// The shape is pinned by TestEntrySiteCallerAccuracy, which asserts exact
-// caller lines for every entry method.
+// The count is stable across the compiler's inlining decisions:
+// an inlined function still reports as its own logical frame,
+// and there is exactly one library function (EntryCaller itself) between the dispatch and the capture.
+// A second wrapper layer is NOT stable —
+// a tail-positioned wrapper call that gets inlined can lose its logical frame entirely (observed empirically) —
+// so the dispatch functions must call EntryCaller DIRECTLY.
+// The shape is pinned by TestEntrySiteCallerAccuracy,
+// which asserts exact caller lines for every entry method.
 const entryCallerSkip = 4
 
-// ddModuleDir is this module's source root (…/dd), derived once from this
-// file's own path. It scopes the entry-funnel file check below to THIS
-// module's logger.go/entry.go — a user module's own logger.go must not be
-// mistaken for the funnel.
+// ddModuleDir is this module's source root (…/dd), derived once from this file's own path.
+// It scopes the entry-funnel file check below to THIS module's logger.go/entry.go —
+// a user module's own logger.go must not be mistaken for the funnel.
 var ddModuleDir = func() string {
 	_, file, _, _ := runtime.Caller(0)
 	if i := strings.LastIndex(file, "/internal/"); i > 0 {
@@ -891,11 +1044,10 @@ var ddModuleDir = func() string {
 	return ""
 }()
 
-// isFunnelSourceFile reports whether a source file is one of dd's entry
-// funnel files — the files containing the entry dispatchers and entry
-// methods (logger.go, entry.go in THIS module). The entry-caller capture
-// uses it to reject frames the fixed skip can only land on when its frame
-// shape is violated.
+// isFunnelSourceFile reports whether a source file is one of dd's entry funnel files —
+// the files containing the entry dispatchers and entry methods (logger.go,
+// entry.go in THIS module).
+// The entry-caller capture uses it to reject frames that the fixed skip produces only on a violated frame shape.
 func isFunnelSourceFile(file string) bool {
 	if ddModuleDir == "" || !strings.HasPrefix(file, ddModuleDir) {
 		return false
@@ -903,36 +1055,23 @@ func isFunnelSourceFile(file string) bool {
 	return strings.HasSuffix(file, "logger.go") || strings.HasSuffix(file, "entry.go")
 }
 
-// degenerateEntryCallerDepth is the depth-based fallback used when the
-// fixed-skip capture does not land on user code (see EntryCaller). From
-// GetCaller's position the user frame sits four frames up: GetCaller,
+// degenerateEntryCallerDepth is the depth-based fallback used when the fixed-skip capture misses user code.
+// See EntryCaller. From GetCaller's position the user frame sits four frames up: GetCaller,
 // EntryCaller, the entry dispatch, the entry method.
 const degenerateEntryCallerDepth = 4
 
-// EntryCaller resolves the caller for a log entry from the shared
-// entry-dispatch functions (logDispatch/logfDispatch/logWithDispatch on both
-// Logger and LoggerEntry), which must call it DIRECTLY: the fixed skip above
-// assumes exactly one dispatch frame and one entry-method frame below the
-// capture, a shape that holds for every public entry method.
-//
-// Resolving here — one frame below the entry method — walks the minimum
-// possible number of stack frames. The previous design resolved from the
-// formatter, 7-9 frames deeper, and that stack unwind was 76% of
-// SimpleLogging's CPU (pprof).
-//
-// A learned offset cannot replace the fixed skip: wrapper entry methods
-// (Info→Log) and direct calls (Log) reach a shared funnel at DIFFERENT stack
-// depths, so any memoized anchor→offset hint is poisoned by whichever path
-// warms it first — resolveDynamicCaller's hint has exactly that latent bug,
-// first exposed by the line-exact entry-site test.
-//
-// The captured frame is validated against dd's entry-funnel files (see
-// isFunnelSourceFile) via a flag on the caller cache — free on a cache hit.
-// A funnel frame means the fixed skip landed too shallow (a future internal
-// path breaking the frame shape); resolution then degrades to the
-// depth-based fallback instead of reporting a dd-internal frame. Callers
-// elsewhere in this module (tests, examples) pass the check and keep the
-// fast path.
+// EntryCaller resolves the caller for a log entry from the shared entry-dispatch functions,
+// (logDispatch/logfDispatch/logWithDispatch on Logger and LoggerEntry),
+// which must call it DIRECTLY:
+// the fixed skip assumes exactly one dispatch frame plus one entry-method frame below the capture.
+// Resolving here walks the fewest frames: the old formatter-position unwind, 7-9 frames deeper,
+// was 76% of SimpleLogging's CPU (pprof).
+// A memoized offset cannot replace the fixed skip:
+// wrapper entries (Info→Log) and direct Log calls reach the funnel at different depths,
+// so any learned anchor→offset hint is poisoned by whichever path warms it first.
+// The captured frame is validated against dd's entry-funnel files via isFunnelSourceFile;
+// a funnel frame means the skip landed too shallow;
+// resolution degrades to the depth-based fallback instead of reporting a dd-internal frame.
 func EntryCaller(fullPath bool) string {
 	var pcs [1]uintptr
 	if runtime.Callers(entryCallerSkip, pcs[:]) == 0 {
@@ -941,19 +1080,17 @@ func EntryCaller(fullPath bool) string {
 	if caller, ok := callerForPCValidated(pcs[0], fullPath); ok {
 		return caller
 	}
-	// Shape violation (a future internal path breaking the frame shape) or an
-	// in-module caller: resolve by depth instead of reporting a dd-internal frame.
+	// Shape violation (a future internal path breaking the frame shape) or an in-module caller:
+	// resolve by depth instead of reporting a dd-internal frame.
 	return GetCaller(degenerateEntryCallerDepth, fullPath)
 }
 
-// findUserFrame walks pcs[0:n] (an already-captured PC window) and returns the
-// index of the first user (non-dd) frame, or found=false when the window
-// contains none. It contains no runtime.Callers call on purpose: a capture
-// issued from a different function sits one frame lower and shifts the anchor
-// out from under the hot path's hint validation (measured as a permanent
-// cold-path regression: a fresh CallerHint allocation per log call).
-// FuncForPC indexes pcs 1:1 (unlike CallersFrames, which expands inlined
-// frames), so the returned index is safe to reuse as a pcs subscript.
+// findUserFrame walks pcs[0:n] (an already-captured PC window) and returns the index of the first user (non-dd) frame,
+// or found=false when the window contains none. It contains no runtime.Callers call on purpose:
+// a capture issued from a different function sits one frame lower,
+// shifting the anchor out from under the hot path's hint validation,
+// which costs a fresh CallerHint allocation per log call. FuncForPC indexes pcs 1:1 (unlike CallersFrames,
+// which expands inlined frames), so the returned index is safe to reuse as a pcs subscript.
 // Shared by both dynamic-caller resolvers.
 func findUserFrame(pcs []uintptr, n int) (off int, found bool) {
 	if n == 0 {
@@ -975,8 +1112,8 @@ func findUserFrame(pcs []uintptr, n int) (off int, found bool) {
 }
 
 // ResolveCaller resolves the caller from the formatter's own stack position.
-// Exported fallback for log-entry paths that reach the formatter without an
-// entry-site capture, so no path can silently lose caller reporting.
+// Exported fallback for log-entry paths that reach the formatter without an entry-site capture,
+// so no path can silently lose caller reporting.
 func (f *MessageFormatter) ResolveCaller(callerDepth int) string {
 	if !f.dynamicCaller {
 		return ""
@@ -984,16 +1121,14 @@ func (f *MessageFormatter) ResolveCaller(callerDepth int) string {
 	return f.resolveDynamicCaller(callerDepth)
 }
 
-// maxSafeOffset bounds frame indexing in resolveDynamicCaller to prevent
-// out-of-range access and guard against pathological stacks. The user frame sits
-// only a handful of frames above the capture anchor, so the pcs buffer capacity
-// (33) is a safe ceiling.
+// maxSafeOffset bounds resolveDynamicCaller's frame indexing,
+// preventing out-of-range access on pathological stacks.
+// The user frame sits only a handful of frames above the capture anchor,
+// so the pcs buffer capacity (33) is a safe ceiling.
 const maxSafeOffset = 32
 
-// isDDFunction reports whether a fully-qualified function name belongs to the dd
-// module's own packages (the root dd package or any subpackage such as /internal).
-// Such frames are skipped during dynamic caller detection. Extracted from the old
-// adjustCallerDepth inline check so it can be unit-tested.
+// isDDFunction reports whether a fully-qualified function name belongs to dd's own packages (root or subpackage);
+// dynamic caller detection skips such frames as non-user frames.
 func isDDFunction(name, prefix string, pkgLen int) bool {
 	if len(name) <= pkgLen || name[:pkgLen] != prefix {
 		return false

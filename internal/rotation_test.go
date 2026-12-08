@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"compress/gzip"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,8 +10,8 @@ import (
 )
 
 var (
-	testErrSymlinkNotAllowed  = errors.New("symlinks not allowed")
-	testErrHardlinkNotAllowed = errors.New("hardlinks not allowed")
+	errTestSymlinkNotAllowed  = errors.New("symlinks not allowed")
+	errTestHardlinkNotAllowed = errors.New("hardlinks not allowed")
 )
 
 func TestOpenFile(t *testing.T) {
@@ -18,11 +19,11 @@ func TestOpenFile(t *testing.T) {
 	testFile := filepath.Join(tmpDir, "test.log")
 
 	// Test opening new file
-	file, size, err := OpenFile(testFile, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+	file, size, err := OpenFile(testFile, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 	if err != nil {
 		t.Fatalf("OpenFile() error = %v", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }() // best-effort cleanup
 
 	if size != 0 {
 		t.Errorf("New file size = %d, want 0", size)
@@ -34,14 +35,14 @@ func TestOpenFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write() error = %v", err)
 	}
-	file.Close()
+	_ = file.Close() // best-effort cleanup
 
 	// Test opening existing file
-	file2, size2, err := OpenFile(testFile, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+	file2, size2, err := OpenFile(testFile, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 	if err != nil {
 		t.Fatalf("OpenFile() existing file error = %v", err)
 	}
-	defer file2.Close()
+	defer func() { _ = file2.Close() }() // best-effort cleanup
 
 	if size2 != int64(n) {
 		t.Errorf("Existing file size = %d, want %d", size2, n)
@@ -52,9 +53,9 @@ func TestOpenFileMissingDirectory(t *testing.T) {
 	// Opening a path in a non-existent directory must fail cleanly rather
 	// than creating the directory.
 	path := filepath.Join(t.TempDir(), "missing", "test.log")
-	file, _, err := OpenFile(path, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+	file, _, err := OpenFile(path, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 	if file != nil {
-		file.Close()
+		_ = file.Close() // best-effort cleanup
 	}
 	if err == nil {
 		t.Error("OpenFile() should fail for a path in a missing directory")
@@ -81,10 +82,10 @@ func TestSymlinkDetection(t *testing.T) {
 		open func(path string) (*os.File, int64, error)
 	}{
 		{"OpenFile", func(p string) (*os.File, int64, error) {
-			return OpenFile(p, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+			return OpenFile(p, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 		}},
 		{"OpenFileExclusive", func(p string) (*os.File, int64, error) {
-			return OpenFileExclusive(p, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+			return OpenFileExclusive(p, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 		}},
 	}
 
@@ -107,10 +108,10 @@ func TestSymlinkDetection(t *testing.T) {
 
 				file, _, err := opener.open(linkPath)
 				if file != nil {
-					file.Close()
+					_ = file.Close() // best-effort cleanup
 				}
-				if !errors.Is(err, testErrSymlinkNotAllowed) {
-					t.Fatalf("%s(symlink) error = %v, want testErrSymlinkNotAllowed", opener.name, err)
+				if !errors.Is(err, errTestSymlinkNotAllowed) {
+					t.Fatalf("%s(symlink) error = %v, want errTestSymlinkNotAllowed", opener.name, err)
 				}
 
 				// The dangling case must not create the symlink's target as a
@@ -150,10 +151,10 @@ func TestHardlinkDetection(t *testing.T) {
 		open func(path string) (*os.File, int64, error)
 	}{
 		{"OpenFile", func(p string) (*os.File, int64, error) {
-			return OpenFile(p, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+			return OpenFile(p, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 		}},
 		{"OpenFileExclusive", func(p string) (*os.File, int64, error) {
-			return OpenFileExclusive(p, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+			return OpenFileExclusive(p, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 		}},
 	}
 
@@ -168,7 +169,7 @@ func TestHardlinkDetection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open normal file: %v", err)
 			}
-			file.Close()
+			_ = file.Close() // best-effort cleanup
 			if size != 5 {
 				t.Errorf("normal file size = %d, want 5", size)
 			}
@@ -181,7 +182,7 @@ func TestHardlinkDetection(t *testing.T) {
 		t.Fatalf("open original file: %v", err)
 	}
 	isHardlinked, err := isHardlink(normalHandle)
-	normalHandle.Close()
+	_ = normalHandle.Close() // best-effort cleanup
 	if err != nil {
 		t.Fatalf("isHardlink() error = %v", err)
 	}
@@ -199,7 +200,7 @@ func TestHardlinkDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open hardlinked file: %v", err)
 	}
-	defer linkHandle.Close()
+	defer func() { _ = linkHandle.Close() }() // best-effort cleanup
 	isHardlinked, err = isHardlink(linkHandle)
 	if err != nil {
 		t.Fatalf("isHardlink() error = %v", err)
@@ -212,10 +213,10 @@ func TestHardlinkDetection(t *testing.T) {
 		t.Run(opener.name+" rejects hardlink", func(t *testing.T) {
 			file, _, err := opener.open(hardlinkFile)
 			if file != nil {
-				file.Close()
+				_ = file.Close() // best-effort cleanup
 			}
-			if !errors.Is(err, testErrHardlinkNotAllowed) {
-				t.Errorf("open hardlinked file error = %v, want %v", err, testErrHardlinkNotAllowed)
+			if !errors.Is(err, errTestHardlinkNotAllowed) {
+				t.Errorf("open hardlinked file error = %v, want %v", err, errTestHardlinkNotAllowed)
 			}
 		})
 	}
@@ -332,7 +333,7 @@ func TestOpenFileExclusive(t *testing.T) {
 	fresh := filepath.Join(tmpDir, "fresh.log")
 
 	// Fresh path: exclusive create succeeds, reports a new (size-0) file.
-	file, size, err := OpenFileExclusive(fresh, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+	file, size, err := OpenFileExclusive(fresh, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 	if err != nil {
 		t.Fatalf("OpenFileExclusive(fresh) error = %v", err)
 	}
@@ -342,15 +343,15 @@ func TestOpenFileExclusive(t *testing.T) {
 	if _, err := file.Write([]byte("payload")); err != nil {
 		t.Fatalf("write error = %v", err)
 	}
-	file.Close()
+	_ = file.Close() // best-effort cleanup
 
 	// Pre-existing file: O_EXCL fails, falls back to OpenFile, which reports
 	// the existing size.
-	file2, size2, err := OpenFileExclusive(fresh, testErrSymlinkNotAllowed, testErrHardlinkNotAllowed)
+	file2, size2, err := OpenFileExclusive(fresh, errTestSymlinkNotAllowed, errTestHardlinkNotAllowed)
 	if err != nil {
 		t.Fatalf("OpenFileExclusive(existing) error = %v", err)
 	}
-	file2.Close()
+	_ = file2.Close() // best-effort cleanup
 	if size2 != 7 {
 		t.Errorf("existing file size = %d, want 7", size2)
 	}
@@ -566,7 +567,10 @@ func TestFindNextBackupIndex(t *testing.T) {
 	basePath := filepath.Join(tmpDir, "test.log")
 
 	// Test with no existing backups
-	index := FindNextBackupIndex(basePath)
+	index, err := FindNextBackupIndex(basePath)
+	if err != nil {
+		t.Fatalf("FindNextBackupIndex() with no backups: %v", err)
+	}
 	if index != 1 {
 		t.Errorf("FindNextBackupIndex() with no backups = %d, want 1", index)
 	}
@@ -576,7 +580,7 @@ func TestFindNextBackupIndex(t *testing.T) {
 	backup2 := GetBackupPath(basePath, 2, false)
 	backup5 := GetBackupPath(basePath, 5, false)
 
-	err := os.WriteFile(backup1, []byte("backup1"), 0644)
+	err = os.WriteFile(backup1, []byte("backup1"), 0644)
 	if err != nil {
 		t.Fatalf("Failed to create backup1: %v", err)
 	}
@@ -592,7 +596,10 @@ func TestFindNextBackupIndex(t *testing.T) {
 	}
 
 	// Test with existing backups (should return 6, next after highest)
-	index = FindNextBackupIndex(basePath)
+	index, err = FindNextBackupIndex(basePath)
+	if err != nil {
+		t.Fatalf("FindNextBackupIndex() with backups 1,2,5: %v", err)
+	}
 	if index != 6 {
 		t.Errorf("FindNextBackupIndex() with backups 1,2,5 = %d, want 6", index)
 	}
@@ -606,7 +613,10 @@ func TestFindNextBackupIndex(t *testing.T) {
 		t.Fatalf("Failed to create backup1gz: %v", err)
 	}
 
-	index = FindNextBackupIndex(basePath)
+	index, err = FindNextBackupIndex(basePath)
+	if err != nil {
+		t.Fatalf("FindNextBackupIndex() with mixed backups: %v", err)
+	}
 	if index != 6 {
 		t.Errorf("FindNextBackupIndex() with mixed .log and .gz backups = %d, want 6", index)
 	}
@@ -619,8 +629,8 @@ func TestFindNextBackupIndex(t *testing.T) {
 		t.Fatalf("Failed to create onlyGz: %v", err)
 	}
 
-	if index = FindNextBackupIndex(basePath2); index != 2 {
-		t.Errorf("FindNextBackupIndex() with compressed backup 1 = %d, want 2", index)
+	if index, err = FindNextBackupIndex(basePath2); err != nil || index != 2 {
+		t.Errorf("FindNextBackupIndex() with compressed backup 1 = %d, %v; want 2, nil", index, err)
 	}
 
 	// Regression for the compress-mode index-reuse race: settled .gz backups
@@ -641,7 +651,77 @@ func TestFindNextBackupIndex(t *testing.T) {
 		t.Fatalf("Failed to create in-flight backup: %v", err)
 	}
 
-	if index = FindNextBackupIndex(basePath3); index != 4 {
-		t.Errorf("FindNextBackupIndex() with in-flight uncompressed backup = %d, want 4", index)
+	if index, err = FindNextBackupIndex(basePath3); err != nil || index != 4 {
+		t.Errorf("FindNextBackupIndex() with in-flight uncompressed backup = %d, %v; want 4, nil", index, err)
 	}
+	// ReadDir failure must surface as an error, not a guessed index: the old
+	// "return 1" silently renamed onto the oldest backup.
+	if _, err = FindNextBackupIndex(filepath.Join(tmpDir, "no_such_subdir", "x.log")); err == nil {
+		t.Error("FindNextBackupIndex() with unreadable directory = nil error, want error")
+	}
+}
+
+// TestVerifyGzipFileFullStream pins the full-stream verification fix: the
+// gzip CRC32/ISIZE trailer is only checked when the reader reaches EOF, so
+// verification must decompress past the historical 100MB LimitReader cap.
+// A backup expanding beyond that cap used to "verify" successfully even with
+// a corrupted or truncated tail.
+func TestVerifyGzipFileFullStream(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "big.log.gz")
+
+	// Highly compressible payload expanding well past the old 100MB cap.
+	const chunkLen = 1 << 20
+	const chunks = 130 // 130MB decompressed
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	gw := gzip.NewWriter(f)
+	chunk := make([]byte, chunkLen)
+	for range chunks {
+		if _, err := gw.Write(chunk); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if err := verifyGzipFile(path); err != nil {
+		t.Fatalf("verifyGzipFile(valid %dMB stream) error = %v", chunks, err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+
+	t.Run("corrupted CRC trailer", func(t *testing.T) {
+		corrupt := make([]byte, len(data))
+		copy(corrupt, data)
+		for i := 1; i <= 8; i++ {
+			corrupt[len(corrupt)-i] ^= 0xFF
+		}
+		p := filepath.Join(tmpDir, "corrupt-trailer.gz")
+		if err := os.WriteFile(p, corrupt, 0600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := verifyGzipFile(p); err == nil {
+			t.Error("verifyGzipFile(corrupted trailer) should fail")
+		}
+	})
+
+	t.Run("truncated trailer", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "truncated.gz")
+		if err := os.WriteFile(p, data[:len(data)-4], 0600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := verifyGzipFile(p); err == nil {
+			t.Error("verifyGzipFile(truncated trailer) should fail")
+		}
+	})
 }

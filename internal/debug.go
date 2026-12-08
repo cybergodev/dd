@@ -32,12 +32,11 @@ func NewDebugBuffer() *DebugBuffer {
 // Release returns the buffer to the pool if it's not too large.
 func (b *DebugBuffer) Release() {
 	if b.Buffer != nil {
-		// SECURITY: zero contents before the buffer leaves our hands —
-		// discarded and pooled alike. These buffers carry full debug payloads
-		// built from user field values; every other pool in this package
-		// (line, args, json builders) zeroes on release for exactly this
-		// reason, and leaving plaintext sensitive data resident in pooled
-		// memory here would contradict that policy.
+		// SECURITY: zero contents before the buffer leaves our hands — discarded and pooled alike.
+		// These buffers carry full debug payloads built from user field values;
+		// every other pool in this package (line, args,
+		// json builders) zeroes on release for exactly this reason,
+		// and leaving plaintext sensitive data resident in pooled memory here would contradict that policy.
 		zeroBuffer(b.Buffer)
 		// Discard buffers that grew too large to prevent unbounded memory growth
 		if b.Cap() <= MaxDebugBufferSize {
@@ -47,23 +46,21 @@ func (b *DebugBuffer) Release() {
 	}
 }
 
-// newDebugEncoder returns a JSON encoder writing into buf with the security
-// defaults shared by all debug output paths.
+// newDebugEncoder returns a JSON encoder writing into buf with the security defaults shared by all debug output paths.
 //
-// SECURITY: HTML escaping stays ON, matching the structured JSON formatter
-// (internal/json.go): debug payloads contain user data that may end up
-// rendered in HTML contexts, so & < > must not pass through raw. The encoder
-// call sites in this file used to disagree (single-arg FormatJSONData true,
-// multi-arg and writeTextItems false), applying the XSS rationale
-// inconsistently within one function's output.
+// SECURITY: HTML escaping stays ON, matching the structured JSON formatter (internal/json.go):
+// debug payloads contain user data that may end up rendered in HTML contexts,
+// so & < > must not pass through raw.
+// Every encoder call site in this file goes through this helper,
+// so the XSS rationale is applied uniformly across debug output paths.
 func newDebugEncoder(w io.Writer) *json.Encoder {
 	encoder := json.NewEncoder(w)
 	encoder.SetEscapeHTML(true)
 	return encoder
 }
 
-// writeString writes to w ignoring errors, for debug/diagnostic output
-// where write failures are not actionable.
+// writeString writes to w ignoring errors,
+// for debug/diagnostic output where write failures are not actionable.
 func writeString(w io.Writer, s string) {
 	_, _ = io.WriteString(w, s)
 }
@@ -91,13 +88,13 @@ func FormatSimpleValue(v any) string {
 		if err == nil {
 			return "nil"
 		}
-		// SEC-003: user Error method — the debug Text/JSON helpers run outside
-		// any recover, so this call must be panic-safe.
+		// SEC-003: user Error method — the debug Text/JSON helpers run outside any recover,
+		// so this call must be panic-safe.
 		return SafeErrorString(err)
 	}
 
 	val := reflect.ValueOf(v)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		if val.IsNil() {
 			return "nil"
 		}
@@ -121,7 +118,8 @@ func FormatJSONData(data ...any) string {
 
 		encoder := newDebugEncoder(buf)
 		if err := encoder.Encode(converted); err != nil {
-			if jsonData, err := json.Marshal(data[0]); err == nil {
+			// SEC-003: data[0] is a raw user value; its MarshalJSON may panic.
+			if jsonData, err := SafeJSONMarshal(data[0]); err == nil {
 				return string(jsonData)
 			}
 			return "{}"
@@ -167,11 +165,10 @@ func FormatJSONData(data ...any) string {
 	return output
 }
 
-// writeTextItems writes each item separated by single spaces, terminated by a
-// trailing newline. leadingSpace emits one space before the first item, for
-// callers that prefix the list with e.g. a caller string. Simple types are
-// written as-is; complex types are rendered as indented JSON; encoding
-// failures fall back to "[i] value".
+// writeTextItems writes each item separated by single spaces,
+// terminated by a trailing newline. leadingSpace emits one space before the first item,
+// for callers that prefix the list with e.g. a caller string. Simple types are written as-is;
+// complex types are rendered as indented JSON; encoding failures fall back to "[i] value".
 func writeTextItems(w io.Writer, data []any, leadingSpace bool) {
 	buf := NewDebugBuffer()
 	defer buf.Release()
@@ -189,6 +186,10 @@ func writeTextItems(w io.Writer, data []any, leadingSpace bool) {
 			continue
 		}
 
+		// Zero before Reset: Release only clears the buffer's CURRENT length,
+		// so bytes of earlier (longer) items — full JSON renderings of user field values —
+		// would stay resident in the pooled capacity.
+		zeroBuffer(buf.Buffer)
 		buf.Reset()
 		convertedItem := ConvertValue(item)
 

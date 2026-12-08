@@ -26,8 +26,8 @@ import (
 // 6. Caller detection
 // 7. Package-level lifecycle (InitDefault + dd.Shutdown)
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Production Patterns ===")
 
@@ -52,7 +52,7 @@ func section1ErrorHandling() {
 	cfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/errors.log")}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Structured error logging
 	logger.ErrorWith("Operation failed",
@@ -94,7 +94,7 @@ func section2RequestTracing() {
 	cfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/requests.log")}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Simulate request flow with tracing
 	processRequest := func(ctx context.Context, path string) {
@@ -196,8 +196,8 @@ func section3GracefulShutdown() {
 
 	logger.Info("Shutting down gracefully")
 
-	// Recommended sequence: wait for in-flight security filter goroutines to
-	// drain, then Shutdown flushes writers and closes with a timeout
+	// Recommended sequence: wait for in-flight security filter goroutines to drain,
+	// then Shutdown flushes writers and closes with a timeout
 	if !logger.WaitForFilterGoroutines(2 * time.Second) {
 		fmt.Println("  Warning: filter goroutines did not drain in time")
 	}
@@ -221,7 +221,7 @@ func section4ConcurrentLogging() {
 	cfg.Targets = []dd.OutputTarget{dd.CustomOutput(io.Discard)} // Avoid I/O overhead for demo
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	numWorkers := runtime.NumCPU()
 	msgsPerWorker := 1000
@@ -264,7 +264,7 @@ func section5Performance() {
 	fastCfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelDevelopment)
 
 	fastLogger, _ := dd.New(fastCfg)
-	defer fastLogger.Close()
+	defer func() { _ = fastLogger.Close() }() // best-effort cleanup
 
 	// Tip 2: Use type-safe fields instead of Any
 	start := time.Now()
@@ -298,15 +298,15 @@ func section5Performance() {
 // Section 6: Caller detection configuration
 //
 // DynamicCaller reports the user's call site by skipping dd-internal frames;
-// FullPath reports the absolute file path instead of the base name. The exact
-// frame reported depends on the call stack and build-time inlining.
+// FullPath reports the absolute file path instead of the base name.
+// The exact frame reported depends on the call stack and build-time inlining.
 func section6CallerDetection() {
 	fmt.Println("6. Caller Detection")
 	fmt.Println("--------------------")
 
 	// Default caller behavior
 	logger1, _ := dd.New()
-	defer logger1.Close()
+	defer func() { _ = logger1.Close() }() // best-effort cleanup
 	logger1.Info("Default caller configuration")
 
 	// DynamicCaller: skip internal frames toward the user call site
@@ -314,7 +314,7 @@ func section6CallerDetection() {
 	cfg.DynamicCaller = true
 
 	logger2, _ := dd.New(cfg)
-	defer logger2.Close()
+	defer func() { _ = logger2.Close() }() // best-effort cleanup
 	logger2.Info("DynamicCaller enabled")
 
 	// Through a wrapper function
@@ -326,14 +326,14 @@ func section6CallerDetection() {
 	// FullPath: absolute path instead of base name
 	cfg.FullPath = true
 	logger3, _ := dd.New(cfg)
-	defer logger3.Close()
+	defer func() { _ = logger3.Close() }() // best-effort cleanup
 	logger3.Info("FullPath enabled")
 
 	fmt.Println()
 }
 
-// Section 7: Package-level lifecycle — InitDefault once at startup, dd.*
-// functions everywhere, bounded teardown with dd.Shutdown at exit.
+// Section 7: Package-level lifecycle — InitDefault once at startup, dd.* functions everywhere,
+// bounded teardown with dd.Shutdown at exit.
 func section7PackageLifecycle() {
 	fmt.Println("7. Package-Level Lifecycle")
 	fmt.Println("---------------------------")
@@ -347,6 +347,10 @@ func section7PackageLifecycle() {
 
 	dd.Info("Global logging configured via InitDefault")
 	dd.WithField("component", "worker").Info("Package-level entry with preset field")
+
+	// The package layer also mirrors writer management and lifecycle:
+	fmt.Printf("  Default logger writers: %d\n", dd.WriterCount())
+	_ = dd.Flush() // best-effort flush before bounded teardown
 
 	// defer dd.Close() is the simple teardown; dd.Shutdown is bounded:
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

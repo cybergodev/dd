@@ -12,9 +12,8 @@ import (
 // Context Keys
 // ============================================================================
 
-// ContextKey is a type-safe key for context values.
-// Using a custom type prevents key collisions with other packages
-// that may also store values in context.
+// ContextKey is a type-safe key for context values;
+// the custom type prevents key collisions with other packages that also store values in context.
 //
 // Example:
 //
@@ -23,28 +22,23 @@ import (
 type ContextKey string
 
 const (
-	// ContextKeyTraceID is the context key for trace ID, used with the
-	// WithTraceID/GetTraceID helpers below.
+	// ContextKeyTraceID is the context key used by WithTraceID/GetTraceID.
 	ContextKeyTraceID ContextKey = "trace_id"
 
-	// ContextKeySpanID is the context key for span ID, used with the
-	// WithSpanID/GetSpanID helpers below.
+	// ContextKeySpanID is the context key used by WithSpanID/GetSpanID.
 	ContextKeySpanID ContextKey = "span_id"
 
-	// ContextKeyRequestID is the context key for request ID, used with the
-	// WithRequestID/GetRequestID helpers below.
+	// ContextKeyRequestID is the context key used by WithRequestID/GetRequestID.
 	ContextKeyRequestID ContextKey = "request_id"
 )
 
-// IMPORTANT: dd's log methods do not accept a context.Context, and configured
-// ContextExtractors are invoked with context.Background() (they cannot see the
-// caller's request context). Values stored by With* are therefore storage
-// helpers for YOUR OWN retrieval — pass them as fields at the call site, as
-// the examples below do. See also the Context Integration section in doc.go.
+// IMPORTANT: dd's log methods take no context;
+// configured ContextExtractors receive context.Background() (they see no request context);
+// values stored by With* are therefore storage helpers for your own retrieval —
+// pass them as fields at the call site. See the Context Integration section in doc.go.
 
-// WithTraceID adds a trace ID to the context.
-// This is the type-safe way to store trace IDs for later retrieval with
-// GetTraceID (see the note above: nothing is extracted automatically).
+// WithTraceID adds a trace ID to the context for later retrieval with GetTraceID;
+// nothing is extracted automatically (see the note above).
 //
 // Example:
 //
@@ -54,9 +48,8 @@ func WithTraceID(ctx context.Context, traceID string) context.Context {
 	return context.WithValue(ctx, ContextKeyTraceID, traceID)
 }
 
-// WithSpanID adds a span ID to the context.
-// This is the type-safe way to store span IDs for later retrieval with
-// GetSpanID (see the note above: nothing is extracted automatically).
+// WithSpanID adds a span ID to the context for later retrieval with GetSpanID;
+// nothing is extracted automatically (see the note above).
 //
 // Example:
 //
@@ -66,9 +59,8 @@ func WithSpanID(ctx context.Context, spanID string) context.Context {
 	return context.WithValue(ctx, ContextKeySpanID, spanID)
 }
 
-// WithRequestID adds a request ID to the context.
-// This is the type-safe way to store request IDs for later retrieval with
-// GetRequestID (see the note above: nothing is extracted automatically).
+// WithRequestID adds a request ID to the context for later retrieval with GetRequestID;
+// nothing is extracted automatically (see the note above).
 //
 // Example:
 //
@@ -78,8 +70,7 @@ func WithRequestID(ctx context.Context, requestID string) context.Context {
 	return context.WithValue(ctx, ContextKeyRequestID, requestID)
 }
 
-// getContextString retrieves a string value from context by key.
-// This is an internal helper to reduce code duplication in getter functions.
+// getContextString retrieves a string value from context by key, shared by the getter functions.
 func getContextString(ctx context.Context, key ContextKey) string {
 	if ctx == nil {
 		// Match the registry's Extract/HookRegistry.Trigger nil tolerance:
@@ -94,8 +85,7 @@ func getContextString(ctx context.Context, key ContextKey) string {
 	return ""
 }
 
-// GetTraceID retrieves the trace ID from the context.
-// Returns an empty string if no trace ID is found.
+// GetTraceID retrieves the trace ID from the context, or an empty string if none is found.
 //
 // Example:
 //
@@ -107,8 +97,7 @@ func GetTraceID(ctx context.Context) string {
 	return getContextString(ctx, ContextKeyTraceID)
 }
 
-// GetSpanID retrieves the span ID from the context.
-// Returns an empty string if no span ID is found.
+// GetSpanID retrieves the span ID from the context, or an empty string if none is found.
 //
 // Example:
 //
@@ -120,8 +109,7 @@ func GetSpanID(ctx context.Context) string {
 	return getContextString(ctx, ContextKeySpanID)
 }
 
-// GetRequestID retrieves the request ID from the context.
-// Returns an empty string if no request ID is found.
+// GetRequestID retrieves the request ID from the context, or an empty string if none is found.
 //
 // Example:
 //
@@ -137,28 +125,22 @@ func GetRequestID(ctx context.Context) string {
 // Context Extractors
 // ============================================================================
 
-// ContextExtractor is a function that extracts logging fields from a context.
-// This allows integration with various tracing frameworks (OpenTelemetry, Jaeger, etc.)
-// by providing custom field extraction logic.
+// ContextExtractor extracts logging fields from a context,
+// enabling integration with tracing frameworks (OpenTelemetry, Jaeger, etc.).
 //
-// Example:
+// IMPORTANT: log methods take no context, so extractors always receive context.Background() —
+// an extractor reading the span from its ctx argument sees an empty span and contributes nothing;
+// pass trace IDs as explicit fields (dd.WithTraceID/dd.GetTraceID).
+// Extractors are for process-global enrichment only (hostname, service name, environment):
 //
-//	// OpenTelemetry trace extractor
-//	otelExtractor := func(ctx context.Context) []Field {
-//	    span := trace.SpanFromContext(ctx)
-//	    if !span.SpanContext().IsValid() {
-//	        return nil
-//	    }
-//	    return []Field{
-//	        String("trace_id", span.SpanContext().TraceID().String()),
-//	        String("span_id", span.SpanContext().SpanID().String()),
-//	    }
+//	hostnameExtractor := func(ctx context.Context) []Field {
+//	    hostname, _ := os.Hostname()
+//	    return []Field{String("hostname", hostname)}
 //	}
 type ContextExtractor func(ctx context.Context) []Field
 
-// contextExtractorRegistry manages a collection of context extractors.
-// It is thread-safe and supports dynamic addition of extractors.
-// Uses atomic.Pointer for lock-free reads.
+// contextExtractorRegistry manages a thread-safe collection of context extractors;
+// additions are serialized by a mutex and reads are lock-free via atomic.Pointer.
 type contextExtractorRegistry struct {
 	extractorsPtr atomic.Pointer[[]ContextExtractor]
 	mu            sync.Mutex // protects modification operations
@@ -172,9 +154,7 @@ func newContextExtractorRegistry() *contextExtractorRegistry {
 	return r
 }
 
-// Add adds a context extractor to the registry.
-// If the extractor is nil, it is ignored.
-// This method is thread-safe.
+// Add adds a context extractor to the registry, ignoring nil extractors. Thread-safe.
 func (r *contextExtractorRegistry) Add(extractor ContextExtractor) {
 	if extractor == nil {
 		return
@@ -195,13 +175,11 @@ func (r *contextExtractorRegistry) Add(extractor ContextExtractor) {
 	r.extractorsPtr.Store(&newExtractors)
 }
 
-// Extract executes all registered extractors and returns the combined fields.
-// Extractors are called in the order they were added.
-// This method is thread-safe and uses lock-free reads.
+// Extract executes all registered extractors, in the order they were added,
+// and returns the combined fields. Thread-safe, with lock-free reads.
 //
-// Panic Recovery: If an extractor panics, the panic is recovered, logged to stderr,
-// and the extractor is skipped. This ensures that a misbehaving extractor cannot
-// crash the application.
+// If an extractor panics, the panic is recovered, logged to stderr,
+// and the extractor is skipped, so a misbehaving extractor cannot crash the application.
 func (r *contextExtractorRegistry) Extract(ctx context.Context) []Field {
 	if r == nil {
 		return nil

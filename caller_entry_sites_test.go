@@ -35,7 +35,7 @@ func TestEntrySiteCallerAccuracy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	entry := logger.WithFields(dd.String("preset", "v"))
 

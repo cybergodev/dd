@@ -18,8 +18,8 @@ import (
 // 6. Filter statistics and monitoring
 // 7. Disable filtering when needed
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Security Features ===")
 
@@ -44,7 +44,7 @@ func section1BasicFiltering() {
 	cfg.Security = dd.DefaultSecurityConfig()
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// These are automatically filtered
 	logger.Info("password=secret123")
@@ -71,14 +71,13 @@ func section1BasicFiltering() {
 	fmt.Println()
 }
 
-// Section 2: Security levels - SecurityConfigForLevel selects filtering
-// strength: Development < Basic < Standard < Strict < Paranoid.
+// Section 2: Security levels - SecurityConfigForLevel selects filtering strength:
+// Development < Basic < Standard < Strict < Paranoid.
 func section2SecurityLevels() {
 	fmt.Println("2. Security Levels")
 	fmt.Println("-------------------")
 
-	// One message, four strengths. Standard replaces the deprecated
-	// DefaultSecureConfig(); DefaultSecurityConfig() equals Basic.
+	// One message, four strengths. DefaultSecurityConfig() equals Basic.
 	sample := "email=admin@corp.example.com user_id=usr8f3a2b confidential=project-x"
 
 	levels := []struct {
@@ -95,10 +94,10 @@ func section2SecurityLevels() {
 		fmt.Printf("  %-9s %s\n", l.level.String()+":", filter.Filter(sample))
 	}
 
-	// Security can also be swapped on an existing logger at runtime
-	// (SetSecurityConfig clones the config; GetSecurityConfig returns a copy)
+	// Security can also be swapped on an existing logger at runtime (SetSecurityConfig clones the config;
+	// GetSecurityConfig returns a copy)
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }()                                         // best-effort cleanup
 	logger.Info(sample)                                                           // default = Basic
 	logger.SetSecurityConfig(dd.SecurityConfigForLevel(dd.SecurityLevelStandard)) // upgrade live
 	logger.Info(sample)                                                           // now Standard
@@ -109,8 +108,8 @@ func section2SecurityLevels() {
 	fmt.Println()
 }
 
-// Section 3: Industry presets - built-in compliance pattern packs on top of
-// the full (Standard) filter.
+// Section 3:
+// Industry presets - built-in compliance pattern packs on top of the full (Standard) filter.
 func section3IndustryPresets() {
 	fmt.Println("3. Industry Presets")
 	fmt.Println("--------------------")
@@ -132,14 +131,14 @@ func section3IndustryPresets() {
 	fmt.Println()
 }
 
-// demoPreset logs one sample through a logger configured with an industry
-// preset. A helper function keeps each preset's logger lifetime scoped to one
-// call (a defer inside the loop above would pile up open loggers).
+// demoPreset logs one sample through a logger configured with an industry preset.
+// A helper function keeps each preset's logger lifetime scoped to one call,
+// (a defer inside the loop above would pile up open loggers).
 func demoPreset(name string, config *dd.SecurityConfig, sample string) {
 	cfg := dd.DefaultConfig()
 	cfg.Security = config
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 	fmt.Printf("  %-24s %s -> ", name, sample)
 	logger.Info(sample)
 }
@@ -166,7 +165,7 @@ func section4CustomFiltering() {
 	}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	logger.Info("internal_token=abc123")       // Filtered
 	logger.Info("session_id=xyz789")           // Filtered
@@ -190,8 +189,8 @@ func (w *captureWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Section 5: Flood protection - per-second rate limits and message size caps
-// configured through SecurityConfig.
+// Section 5:
+// Flood protection - per-second rate limits and message size caps configured through SecurityConfig.
 func section5FloodProtection() {
 	fmt.Println("5. Rate Limiting & Message Size")
 	fmt.Println("--------------------------------")
@@ -209,7 +208,7 @@ func section5FloodProtection() {
 
 	rateLogger, _ := dd.New(rateCfg)
 	rateOut := rateCfg.Targets[0].Writer.(*captureWriter)
-	defer rateLogger.Close()
+	defer func() { _ = rateLogger.Close() }() // best-effort cleanup
 
 	// Burst 50 messages in one second: ~10 pass (5/s budget + 5 burst tokens)
 	const total = 50
@@ -227,7 +226,7 @@ func section5FloodProtection() {
 
 	sizeLogger, _ := dd.New(sizeCfg)
 	sizeOut := sizeCfg.Targets[0].Writer.(*captureWriter)
-	defer sizeLogger.Close()
+	defer func() { _ = sizeLogger.Close() }() // best-effort cleanup
 
 	sizeLogger.Info(strings.Repeat("x", 300))
 	fmt.Printf("  Size limit: 300-char message -> %d-byte line (cap 120)\n",
@@ -241,11 +240,10 @@ func section6FilterStats() {
 	fmt.Println("6. Filter Statistics")
 	fmt.Println("---------------------")
 
-	// A SensitiveDataFilter tracks how many messages it filtered and how many
-	// values it redacted. When a filter is attached via SecurityConfig, the
-	// logger clones it (defensive copy), so the logger's internal counters are
-	// not visible on this instance. To observe statistics, drive the filter
-	// directly with Filter().
+	// A SensitiveDataFilter tracks how many messages it filtered and how many values it redacted.
+	// When a filter is attached via SecurityConfig, the logger clones it (defensive copy),
+	// so the logger's internal counters are not visible on this instance. To observe statistics,
+	// drive the filter directly with Filter().
 	filter := dd.NewSensitiveDataFilter()
 
 	// Apply filtering directly to accumulate real statistics
@@ -284,7 +282,7 @@ func section7DisableFiltering() {
 	cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelDevelopment)
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	logger.Info("password=raw_password") // Not filtered
 

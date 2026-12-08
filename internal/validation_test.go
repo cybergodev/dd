@@ -350,3 +350,13 @@ func TestValidateFieldKeyBasic(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateNoADSBareDrive pins the bare drive reference ("C:") passing
+// ADS validation — it has no stream name to flag.
+func TestValidateNoADSBareDrive(t *testing.T) {
+	for _, path := range []string{"C:", "z:", `C:`, "c"} {
+		if err := validateNoADS(path); err != nil {
+			t.Errorf("validateNoADS(%q) error = %v, want nil", path, err)
+		}
+	}
+}

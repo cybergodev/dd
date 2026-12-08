@@ -36,8 +36,7 @@ func (a HashAlgorithm) String() string {
 
 // IntegrityConfig configures log integrity verification.
 type IntegrityConfig struct {
-	// SecretKey is the secret key for HMAC signatures.
-	// Must be at least 32 bytes for SHA-256.
+	// SecretKey is the secret key for HMAC signatures; must be at least 32 bytes for SHA-256.
 	// IMPORTANT: Keep this key secure and rotate periodically.
 	SecretKey []byte
 
@@ -48,13 +47,20 @@ type IntegrityConfig struct {
 	// IncludeTimestamp determines if timestamps are included in signatures.
 	IncludeTimestamp bool
 
-	// IncludeSequence determines if monotonic sequence numbers are included
-	// in the signed payload. This enables replay-attack detection during
-	// verification (consumers must track observed sequence numbers to reject
-	// duplicates); it does not by itself prevent replay.
+	// IncludeSequence determines if monotonic sequence numbers are included in the signed payload.
+	// Enables replay-attack detection during verification,
+	// provided consumers track observed sequence numbers to reject duplicates;
+	// it does not by itself prevent replay.
+	// Verify also accepts legacy entries signed without a sequence,
+	// so requiring IncludeSequence on the verifier side does not reject those.
 	IncludeSequence bool
 
 	// SignaturePrefix is the prefix for signatures in log output.
+	// A bracket in the prefix is fine (Verify scans for the closing bracket from the prefix END),
+	// but the exact prefix "]" is rejected:
+	// Verify locates the signature via LastIndex,
+	// and "]" matches the signature's own closing bracket,
+	// so every Sign→Verify round-trip would silently report invalid.
 	// Default: "[SIG:"
 	SignaturePrefix string
 }
@@ -70,12 +76,15 @@ func (c IntegrityConfig) Validate() error {
 	default:
 		return fmt.Errorf("unsupported hash algorithm: %v", c.HashAlgorithm)
 	}
+	if c.SignaturePrefix == "]" {
+		return fmt.Errorf("signature prefix %q collides with the signature closing bracket and can never verify", c.SignaturePrefix)
+	}
 	return nil
 }
 
 // DefaultIntegrityConfigSafe returns an IntegrityConfig with sensible defaults.
 // Returns an error if the secure random key generation fails (does not panic).
-// This is the recommended function for production environments.
+// Recommended for production.
 //
 // Example:
 //
@@ -118,8 +127,8 @@ var signResultPool = sync.Pool{
 }
 
 // IntegritySigner signs log entries for integrity verification.
-// It creates a new HMAC hasher for each Sign/Verify operation to ensure
-// correct key management without pool-related complications.
+// It creates a new HMAC hasher for each Sign/Verify operation,
+// ensuring correct key management without pool-related complications.
 type IntegritySigner struct {
 	config    *IntegrityConfig
 	secretKey []byte // Store key for creating new hashers
@@ -129,14 +138,12 @@ type IntegritySigner struct {
 // NewIntegritySigner creates a new IntegritySigner with the given configuration.
 // Use DefaultIntegrityConfigSafe() to generate a cryptographically secure key.
 //
-// SECURITY: after the key is copied into the signer, the caller's cfg.SecretKey
-// bytes are zeroed so the key material exists in only one place. The passed
-// config therefore cannot be reused to create a second signer — call
-// IntegrityConfig.Clone() (or generate a fresh key) per signer.
+// SECURITY: after the key is copied into the signer,
+// the caller's cfg.SecretKey bytes are zeroed so the key material exists in only one place.
+// The passed config therefore cannot be reused to create a second signer —
+// call IntegrityConfig.Clone() (or generate a fresh key) per signer.
 //
-// Returns errors:
-//   - When SecretKey is less than 32 bytes
-//   - When HashAlgorithm is not supported
+// Returns an error when SecretKey is shorter than 32 bytes or HashAlgorithm is unsupported.
 //
 // Example:
 //
@@ -170,8 +177,8 @@ func NewIntegritySigner(cfg IntegrityConfig) (*IntegritySigner, error) {
 }
 
 // newHasher creates a new HMAC-SHA256 hasher configured with the secret key.
-// Each operation gets a fresh hasher to avoid pool-related key management issues
-// where hmac.Reset() restores the original creation key rather than a nil-key state.
+// Each operation gets a fresh hasher to avoid pool-related key management issues:
+// hmac.Reset() restores the original creation key, not a nil-key state.
 // The allocation cost is negligible compared to the crypto operation itself.
 func (s *IntegritySigner) newHasher() hash.Hash {
 	return hmac.New(sha256.New, s.secretKey)
@@ -213,17 +220,16 @@ func (s *IntegritySigner) signData(data *bytes.Buffer) *signResult {
 	return result
 }
 
-// buildSignatureString constructs the signature output string from the sign
-// result. It is pure with respect to the pools: it borrows nothing and does
-// NOT recycle result — the caller owns result and releases it (see Sign/
-// SignFields), keeping borrow and release lexically adjacent. The string is
-// short-lived and already allocation-bound (String + base64), so a
-// strings.Builder beats pooling here; this also stops the HMAC-payload pool
-// (signDataPool) from being borrowed for an unrelated purpose.
+// buildSignatureString constructs the signature output string from the sign result.
+// It is pure with respect to the pools: it borrows nothing and does NOT recycle result —
+// the caller owns result and releases it (see Sign/SignFields),
+// keeping borrow and release lexically adjacent.
+// The string is short-lived and already allocation-bound (String + base64),
+// so a strings.Builder beats pooling here;
+// this also stops the HMAC-payload pool (signDataPool) from being borrowed for an unrelated purpose.
 func (s *IntegritySigner) buildSignatureString(result *signResult) string {
 	var sb strings.Builder
-	// prefix + worst-case ts (19 digits) + seq (20 digits) + separators +
-	// base64 of a 32-byte HMAC (43 chars) + "]"
+	// prefix + worst-case ts (19 digits) + seq (20 digits) + separators + base64 of a 32-byte HMAC (43 chars) + "]"
 	sb.Grow(len(s.config.SignaturePrefix) + 88)
 
 	sb.WriteString(s.config.SignaturePrefix)
@@ -241,8 +247,7 @@ func (s *IntegritySigner) buildSignatureString(result *signResult) string {
 }
 
 // putSignResult zeroes the signature bytes and recycles the signResult.
-// Callers must invoke it exactly once per signResultPool.Get, via defer next
-// to the Get.
+// Callers must invoke it exactly once per signResultPool.Get, via defer next to the Get.
 func putSignResult(result *signResult) {
 	for i := range result.signature {
 		result.signature[i] = 0
@@ -253,11 +258,11 @@ func putSignResult(result *signResult) {
 
 // Sign generates an HMAC signature for a log message.
 // The signature includes the message, timestamp, and sequence number (if configured).
-// Returns the signature string that should be appended to the log entry.
-// This method is thread-safe and can be called concurrently.
+// Returns the signature string to append to the log entry.
+// Sign is thread-safe and can be called concurrently.
 //
-// Signature format: [SIG:timestamp:sequence:signature] where timestamp and sequence
-// are included only if configured. This allows proper verification of all signed data.
+// Signature format: [SIG:timestamp:sequence:signature];
+// timestamp and sequence are included only if configured.
 func (s *IntegritySigner) Sign(message string) string {
 	if s == nil {
 		return ""
@@ -283,12 +288,21 @@ func (s *IntegritySigner) Sign(message string) string {
 	return s.buildSignatureString(result)
 }
 
-// SignFields generates an HMAC signature for a message with fields.
-// Fields are included in the signature for additional integrity.
-// This method is thread-safe and can be called concurrently.
+// SignFields signs a message together with its structured fields,
+// folded into the signed payload ("message|key=value|...").
+// SignFields is thread-safe and can be called concurrently.
 //
-// Signature format: [SIG:timestamp:sequence:signature] where timestamp and sequence
-// are included only if configured. This allows proper verification of all signed data.
+// LIMITATION: SignFields output verifies through Verify only when the line is the signed payload.
+// SignFields hashes the message plus "|key=value" per field (values via %v),
+// then "|timestamp" and "|sequence" as configured;
+// Verify rebuilds the whole pre-signature line (a single trailing space is tolerated)
+// and re-derives "|timestamp|sequence" from the strings embedded in the signature,
+// so IncludeTimestamp/IncludeSequence do not affect the round-trip;
+// what matters is that the emitted line equals the field concatenation.
+// To get a verifiable signature, format the line first and sign it with Sign;
+// use SignFields only when the verifier rebuilds the same payload.
+//
+// Signature format: same as Sign ([SIG:timestamp:sequence:signature]).
 func (s *IntegritySigner) SignFields(message string, fields []Field) string {
 	if s == nil {
 		return ""
@@ -302,7 +316,7 @@ func (s *IntegritySigner) SignFields(message string, fields []Field) string {
 		data.WriteString("|")
 		data.WriteString(f.Key)
 		data.WriteString("=")
-		fmt.Fprintf(data, "%v", f.Value)
+		fmt.Fprintf(data, "%v", f.Get())
 	}
 
 	// SECURITY: Zero buffer on panic to prevent key material leak from pool
@@ -335,8 +349,9 @@ type LogIntegrity struct {
 
 // Verify verifies the integrity of a log entry.
 // It validates that the signature matches the message, timestamp, and sequence (if configured).
-// Returns the verification result and any error.
-// This method is thread-safe and can be called concurrently.
+// A non-nil error is returned only when the signer itself is nil;
+// an invalid signature yields Valid=false with a nil error.
+// Verify is thread-safe and can be called concurrently.
 func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 	if s == nil {
 		return nil, fmt.Errorf("signer is nil")
@@ -351,13 +366,13 @@ func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 		}, nil
 	}
 
-	// SEC-003: scan for the closing ']' only AFTER the prefix. A custom
-	// SignaturePrefix may itself contain ']' (Validate does not reject one),
+	// SEC-003: scan for the closing ']' only AFTER the prefix.
+	// A custom SignaturePrefix may itself contain ']' (Validate does not reject one),
 	// and scanning from the prefix start would find that inner bracket first,
 	// inverting the content slice bounds (entry[hi:lo]) and panicking —
-	// reachable from the Sign→Verify round-trip itself. For prefixes without
-	// ']' the first bracket after the prefix start is also the first after
-	// the prefix end, so this is byte-identical to the old scan.
+	// reachable from the Sign→Verify round-trip itself.
+	// For prefixes without ']' the first bracket after the prefix start is also the first after the prefix end,
+	// so this is byte-identical to the old scan.
 	prefixEnd := sigStart + len(s.config.SignaturePrefix)
 	sigEnd := strings.Index(entry[prefixEnd:], "]")
 	if sigEnd == -1 {
@@ -420,12 +435,11 @@ func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 	}
 
 	// Rebuild the signed payload and compare signatures (constant-time).
-	// Try the message as extracted first; on mismatch, retry once with a single
-	// trailing space stripped: AuditLogger.writeEvent (and other callers)
-	// append the signature after a one-space separator, but Sign() signs the
-	// message WITHOUT that separator. Without the retry, every audit-written
-	// entry failed verification because the separator byte leaked into the
-	// re-signed payload.
+	// Try the message as extracted first; on mismatch,
+	// retry once with a single trailing space stripped:
+	// AuditLogger.writeEvent (and other callers) append the signature after a one-space separator,
+	// but Sign() signs the message WITHOUT that separator. Without the retry,
+	// every audit-written entry failed verification because the separator byte leaked into the re-signed payload.
 	if hmac.Equal(signature, s.expectedSignature(message, timestampStr, sequenceStr)) {
 		return &LogIntegrity{
 			Valid:     true,
@@ -451,11 +465,10 @@ func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 	}, nil
 }
 
-// expectedSignature rebuilds the signed payload for message using the timestamp
-// and sequence strings exactly as they appeared inside the signature, and
-// returns the HMAC that Sign() would have produced for that combination.
-// Shared by Verify and verifyLegacy so both stay in lock-step with signData's
-// payload format.
+// expectedSignature rebuilds the signed payload that Sign() would hash for message,
+// using the timestamp and sequence strings exactly as they appeared inside the signature.
+// It returns the HMAC for that combination.
+// Shared by Verify and verifyLegacy so both stay in lock-step with signData's payload format.
 func (s *IntegritySigner) expectedSignature(message, timestampStr, sequenceStr string) []byte {
 	data := signDataPool.Get().(*bytes.Buffer)
 	data.Reset()
@@ -486,8 +499,8 @@ func (s *IntegritySigner) expectedSignature(message, timestampStr, sequenceStr s
 	return hasher.Sum(nil)
 }
 
-// verifyLegacy handles verification of legacy signature format (just base64 without metadata).
-// This provides backward compatibility with signatures created before the format change.
+// verifyLegacy handles verification of legacy signature format (just base64 without metadata),
+// preserving backward compatibility with signatures created before the format change.
 func (s *IntegritySigner) verifyLegacy(message, sigStr string) (*LogIntegrity, error) {
 	// Decode signature
 	signature, err := base64.RawURLEncoding.DecodeString(sigStr)
@@ -498,9 +511,9 @@ func (s *IntegritySigner) verifyLegacy(message, sigStr string) (*LogIntegrity, e
 		}, nil
 	}
 
-	// For legacy signatures, we can only verify the message portion.
-	// On mismatch, retry once with a single trailing space stripped — the same
-	// separator handling as Verify (see the comment there).
+	// For legacy signatures, we can only verify the message portion. On mismatch,
+	// retry once with a single trailing space stripped —
+	// the same separator handling as Verify (see the comment there).
 	valid := hmac.Equal(signature, s.expectedSignature(message, "", ""))
 	msg := message
 	if !valid {
@@ -559,7 +572,8 @@ func (c *IntegrityConfig) Clone() IntegrityConfig {
 }
 
 // MarshalJSON implements json.Marshaler for IntegrityConfig.
-// Note: SecretKey is intentionally not marshaled for security reasons.
+// SecretKey is intentionally not marshaled for security reasons (only its length is exposed).
+// The error return is always nil for this fixed field set.
 func (c *IntegrityConfig) MarshalJSON() ([]byte, error) {
 	if c == nil {
 		return []byte("null"), nil

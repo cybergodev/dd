@@ -17,17 +17,16 @@ const (
 )
 
 const (
-	// defaultCallerDepth is the base caller depth handed to the formatter's
-	// fallback resolver (ResolveCaller -> GetCaller). The hot path resolves the
-	// caller at the entry-dispatch sites via internal.EntryCaller (fixed skip,
-	// no depth arithmetic); this value only matters for the depth-based
-	// fallback paths that recover from a violated capture frame shape.
+	// defaultCallerDepth is the base caller depth handed to the formatter's fallback resolver,
+	// which is the ResolveCaller -> GetCaller pair.
+	// The hot path uses internal.EntryCaller at entry dispatch with fixed skip and no depth arithmetic;
+	// it only matters for depth-based fallback recovery from a violated capture frame shape.
 	defaultCallerDepth = 3
 
-	// entryCallerDepth is the additional caller depth LoggerEntry paths add on
-	// top of defaultCallerDepth for the formatter's fallback resolver — the
-	// entry funnel (entry dispatch -> logFiltered -> logCoreWithDepth) carries
-	// more stack layers than the (*Logger) funnels.
+	// entryCallerDepth is the extra caller depth LoggerEntry paths add on top of defaultCallerDepth.
+	// It serves the formatter's fallback resolver —
+	// the entry funnel (entry dispatch -> logFiltered -> logCoreWithDepth)
+	// carries more stack layers than the (*Logger) funnels.
 	// The entry-site capture itself uses the same fixed skip for both layers.
 	entryCallerDepth = 2
 )
@@ -37,19 +36,19 @@ const (
 	// Prevents path traversal attacks and memory exhaustion from malicious paths.
 	maxPathLength = 4096
 
-	// maxMessageSize limits formatted log messages to 5MB.
-	// This prevents memory exhaustion from extremely large log entries while
-	// allowing substantial content (e.g., stack traces with context).
+	// maxMessageSize limits formatted log messages to 5MB,
+	// preventing memory exhaustion while allowing substantial content,
+	// such as stack traces with context.
 	maxMessageSize = 5 * 1024 * 1024
 
 	// maxInputLength limits input for sensitive data filtering to 256KB.
-	// Beyond this size, filtering becomes CPU-intensive. The boundary-aware
-	// truncation ensures sensitive data is still detected at the edges.
+	// Beyond this size, filtering becomes CPU-intensive.
+	// The boundary-aware truncation ensures sensitive data is still detected at the edges.
 	maxInputLength = 256 * 1024
 
-	// maxWriterCount limits concurrent writers to 100.
-	// This prevents resource exhaustion from misconfigured loggers while
-	// allowing reasonable multi-output scenarios (file + stdout + network).
+	// maxWriterCount limits concurrent writers to 100,
+	// preventing resource exhaustion from misconfigured loggers,
+	// while allowing reasonable multi-output scenarios (file + stdout + network).
 	maxWriterCount = 100
 
 	// maxPatternLength limits regex patterns to 1000 characters.
@@ -98,12 +97,12 @@ const (
 	dirPermissions = 0700
 )
 
-// FilePermissions (0600) for log files is defined in internal/json.go.
+// FilePermissions (0600) for log files is defined in internal/rotation.go.
 
 const (
 	// defaultFilterTimeout is the maximum time for sensitive data filtering.
-	// This timeout protects against ReDoS (Regular Expression Denial of Service)
-	// attacks on malicious input with complex regex patterns.
+	// This timeout protects against ReDoS attacks — Regular Expression Denial of Service —
+	// on malicious input with complex regex patterns.
 	// 50ms provides reasonable protection while allowing thorough filtering.
 	defaultFilterTimeout = 50 * time.Millisecond
 
@@ -120,7 +119,7 @@ const (
 	// Inputs larger than this use async processing with timeout protection.
 	filterMediumInputThreshold = 100 * fastPathThreshold // 10KB
 
-	// filterDirectProcessThreshold is the maximum input size for direct processing
+	// filterDirectProcessThreshold is the maximum input size for direct processing,
 	// without match-walking during timeout-protected filtering.
 	filterDirectProcessThreshold = 32 * 1024 // 32KB
 )
@@ -132,34 +131,31 @@ const (
 )
 
 const (
-	// defaultFatalFlushTimeout is the maximum time to wait for logger flush
-	// during fatal log handling. This ensures the program can exit even if
-	// the underlying writer is blocked or unresponsive.
+	// defaultFatalFlushTimeout is the maximum time to wait for logger flush during fatal log handling,
+	// so the program can exit even if the underlying writer is blocked or unresponsive.
 	defaultFatalFlushTimeout = 5 * time.Second
 
-	// defaultLoggerCloseDelay is the delay before closing an old logger
-	// when SetDefault() is called with a new logger. This allows in-flight
-	// log operations to complete before the old logger is closed.
+	// defaultLoggerCloseDelay is the delay before closing an old logger,
+	// when SetDefault() is called with a new logger,
+	// letting in-flight log operations complete before the old logger is closed.
 	defaultLoggerCloseDelay = 100 * time.Millisecond
 )
 
 const (
 	defaultJSONIndent = "  "
-	// fastPathThreshold is the input length threshold (bytes) below which
-	// regex filtering skips chunking and timeout protection.
+	// fastPathThreshold is the input length threshold (bytes)
+	// below which regex filtering skips chunking and timeout protection.
 	// Small inputs are processed directly for better performance.
 	fastPathThreshold = 100
 
-	// boundaryCheckSize is the size of the boundary region to check for sensitive data
-	// when truncating input. This ensures patterns spanning the truncation boundary
-	// are still detected and redacted.
+	// boundaryCheckSize is the boundary region size checked for sensitive data during truncation,
+	// so patterns spanning the truncation boundary are still detected and redacted.
 	// Set to 512 to cover most sensitive data patterns (credit cards, SSNs, API keys, etc.)
 	boundaryCheckSize = 512
 
-	// boundaryLookahead caps how far past the truncation point the boundary
-	// scan may read. It must cover the longest single-pattern match that can
-	// straddle the cut (a PEM private key block matches ~4KB), while bounding
-	// the truncation-time regex scan to a fixed-size window.
+	// boundaryLookahead caps how far past the truncation point the boundary scan may read.
+	// It must cover the longest single-pattern match straddling the cut (a PEM key block is ~4KB),
+	// while bounding the truncation-time regex scan to a fixed-size window.
 	boundaryLookahead = 4096
 )
 
@@ -169,11 +165,10 @@ const (
 	debugVisualizationDepth = 2
 )
 
-// DefaultLogPath is a conventional log file path ("logs/app.log"), provided as
-// a convenience constant for callers configuring file output:
+// DefaultLogPath is a conventional log file path ("logs/app.log"),
+// provided as a convenience constant for callers configuring file output:
 //
 //	cfg.Targets = []dd.OutputTarget{dd.FileOutput(dd.DefaultLogPath)}
 //
-// No configuration uses it implicitly — file targets always require an
-// explicit path.
+// No configuration uses it implicitly — file targets always require an explicit path.
 const DefaultLogPath = "logs/app.log"

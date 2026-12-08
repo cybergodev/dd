@@ -15,16 +15,14 @@ const (
 	// RateLimitStrategySample samples messages when rate limit is exceeded (1 in N).
 	RateLimitStrategySample
 	// RateLimitStrategyThrottle throttles messages to the configured rate.
-	// NOTE: in this non-blocking implementation it behaves like
-	// RateLimitStrategyDrop — over-limit messages are dropped rather than
-	// delayed. Retained for API completeness and future non-blocking throttle
-	// strategies; do not rely on it for true backpressure today.
+	// NOTE: in this non-blocking implementation it behaves like RateLimitStrategyDrop —
+	// over-limit messages are dropped, not delayed.
+	// Retained for API completeness; do not rely on it for backpressure today.
 	RateLimitStrategyThrottle
 )
 
-// RateLimitConfig configures the rate limiter for preventing log flooding.
-// Rate limiting protects against DoS attacks via excessive logging and helps
-// maintain system stability under load.
+// RateLimitConfig configures the rate limiter for preventing log flooding,
+// which protects against DoS via excessive logging and keeps the system stable.
 type RateLimitConfig struct {
 	// MaxMessagesPerSecond is the maximum number of messages allowed per second.
 	// Set to 0 to disable message rate limiting.
@@ -36,8 +34,8 @@ type RateLimitConfig struct {
 	// Default: 10MB/second
 	MaxBytesPerSecond int64
 
-	// BurstSize allows temporary bursts above the rate limit.
-	// This is useful for handling sudden spikes in log volume.
+	// BurstSize allows temporary bursts above the rate limit,
+	// handling sudden spikes in log volume.
 	// Default: 1000 messages
 	BurstSize int
 
@@ -63,11 +61,10 @@ func DefaultRateLimitConfig() *RateLimitConfig {
 	}
 }
 
-// RateLimiter implements per-second rate limiting for log messages: fixed
-// per-second budgets (messages, bytes) refilled once per wall-clock second,
+// RateLimiter implements per-second rate limiting for log messages:
+// fixed per-second budgets (messages, bytes) refilled once per wall-clock second,
 // plus a burst allowance on top of the message budget.
-// It uses a combination of atomic operations and mutex for thread-safe access.
-// The mutex is only used for second boundary transitions to avoid TOCTOU races.
+// Atomic everywhere except second-boundary transitions, guarded by a mutex to avoid TOCTOU races.
 type RateLimiter struct {
 	config *RateLimitConfig
 
@@ -105,11 +102,10 @@ func NewRateLimiter(config *RateLimitConfig) *RateLimiter {
 	return rl
 }
 
-// maybeResetSecond advances the per-second accounting window when the wall-clock
-// second changes. It uses a mutex with double-checked locking so that
-// second-boundary resets are safe under concurrency (preventing TOCTOU races on
-// the per-second counters and token buckets). Within a second it is a lock-free
-// atomic load, keeping the hot path cheap.
+// maybeResetSecond advances the per-second accounting window when the wall-clock second changes.
+// It uses a mutex with double-checked locking,
+// so second-boundary resets are safe under concurrency (preventing TOCTOU races on the per-second counters and token buckets).
+// Within a second it is a lock-free atomic load, keeping the hot path cheap.
 func (rl *RateLimiter) maybeResetSecond(now time.Time) {
 	nowSec := now.Unix()
 	if nowSec == rl.currentSecond.Load() {
@@ -117,16 +113,16 @@ func (rl *RateLimiter) maybeResetSecond(now time.Time) {
 	}
 	rl.secondMu.Lock()
 	defer rl.secondMu.Unlock()
-	// Double-check after acquiring the lock: another goroutine may have
-	// already advanced the window while we were waiting.
+	// Double-check after acquiring the lock:
+	// another goroutine may have already advanced the window while we were waiting.
 	if nowSec == rl.currentSecond.Load() {
 		return
 	}
-	// SECURITY: only advance the window FORWARD. A backwards wall-clock step
-	// (NTP correction, VM snapshot resume, manual change) used to trigger
-	// this reset too, fully refilling the budgets on every observed second
-	// transition — refreshing the flood-protection budget many times per
-	// actual second. Treat a backwards step as "still the same window".
+	// SECURITY: only advance the window FORWARD. A backwards wall-clock step (NTP correction,
+	// VM snapshot resume, manual change) must not reset the window:
+	// doing so would refill the budgets on every observed second transition,
+	// refreshing the flood-protection budget many times per actual second.
+	// Treat a backwards step as "still the same window".
 	if nowSec < rl.currentSecond.Load() {
 		return
 	}
@@ -141,12 +137,11 @@ func (rl *RateLimiter) maybeResetSecond(now time.Time) {
 	}
 }
 
-// AllowMessage applies only the per-message rate limit (message count plus the
-// burst token bucket). It is the cheap pre-format gate on the logger hot path,
-// where the formatted message size is not yet known.
+// AllowMessage applies only the per-message rate limit (message count plus the burst token bucket).
+// It is the cheap pre-format gate on the logger hot path (the formatted size is not yet known).
 //
-// Returns true if the message is allowed to proceed, false if it should be
-// dropped or sampled per the configured Strategy.
+// Returns true if the message is allowed to proceed,
+// false if it should be dropped or sampled per the configured Strategy.
 func (rl *RateLimiter) AllowMessage() bool {
 	if rl == nil || rl.config == nil || rl.config.MaxMessagesPerSecond <= 0 {
 		return true
@@ -163,12 +158,12 @@ func (rl *RateLimiter) AllowMessage() bool {
 	return true
 }
 
-// AllowBytes applies only the byte rate limit (byte count plus the byte token
-// bucket) for a message of the given size. It is the post-format gate, where
-// the formatted message length is known.
+// AllowBytes applies only the byte rate limit (byte count plus the byte token bucket)
+// for a message of the given size.
+// It is the post-format gate, where the formatted message length is known.
 //
-// Returns true if the message is allowed to proceed, false if it should be
-// dropped or sampled per the configured Strategy.
+// Returns true if the message is allowed to proceed,
+// false if it should be dropped or sampled per the configured Strategy.
 func (rl *RateLimiter) AllowBytes(msgSize int) bool {
 	if rl == nil || rl.config == nil || rl.config.MaxBytesPerSecond <= 0 || msgSize <= 0 {
 		return true
@@ -179,13 +174,13 @@ func (rl *RateLimiter) AllowBytes(msgSize int) bool {
 	}
 	// Over the per-second byte budget: try to spend byte tokens.
 	if rl.byteTokens.Add(-int64(msgSize)) < 0 {
-		rl.byteTokens.Add(int64(msgSize)) // restore tokens
-		rl.byteCount.Add(-int64(msgSize)) // don't count rejected bytes
-		// The message already passed AllowMessage, which incremented
-		// messageCount; since it is now rejected by the byte gate, roll back
-		// that count so the per-message budget isn't consumed by dropped
-		// messages. AllowMessage is a no-op (no increment) when
-		// MaxMessagesPerSecond <= 0, so only roll back when it is active.
+		rl.byteTokens.Add(int64(msgSize))         // restore tokens
+		subFloored(&rl.byteCount, int64(msgSize)) // don't count rejected bytes
+		// The message already passed AllowMessage, which incremented messageCount;
+		// since it is now rejected by the byte gate,
+		// roll back that count so the per-message budget isn't consumed by dropped messages.
+		// AllowMessage is a no-op (no increment) when MaxMessagesPerSecond <= 0,
+		// so only roll back when it is active.
 		if rl.config.MaxMessagesPerSecond > 0 {
 			decrementFloored(&rl.messageCount)
 		}
@@ -195,19 +190,14 @@ func (rl *RateLimiter) AllowBytes(msgSize int) bool {
 }
 
 // decrementFloored decrements v by one, never below zero.
-//
-// The byte gate's messageCount rollback assumed AllowMessage had incremented
-// the same limiter instance in the same accounting window, but neither holds
-// under concurrency: the logger loads its rate limiter twice (AllowMessage in
-// shouldLog, AllowBytes in logCoreWithDepth), and SetSecurityConfig can swap
-// the instance between the two — or maybeResetSecond can zero the counter
-// between the increment and the rollback. A plain Add(-1) then drives
-// messageCount negative, and a negative count lets the window admit more than
-// MaxMessagesPerSecond messages until the next reset. Flooring the rollback at
-// zero keeps the invariant "messageCount >= 0"; when the increment is missing
-// the rollback is skipped, which can only over-consume a message slot
-// (fail-closed). Off the happy path: this runs only when the byte gate
-// rejects a message.
+// The messageCount rollback cannot assume the increment came from this limiter instance and window:
+// the logger loads its rate limiter twice (AllowMessage in shouldLog,
+// AllowBytes in logCoreWithDepth); SetSecurityConfig can swap the instance between the calls;
+// maybeResetSecond can zero the counter in between.
+// A plain Add(-1) would then drive messageCount negative,
+// letting the window admit more than MaxMessagesPerSecond messages until the next reset.
+// Flooring keeps "messageCount >= 0"; a missing increment skips the rollback (fail-closed).
+// Off the happy path: runs only when the byte gate rejects a message.
 func decrementFloored(v *atomic.Int64) {
 	for {
 		current := v.Load()
@@ -220,15 +210,37 @@ func decrementFloored(v *atomic.Int64) {
 	}
 }
 
-// ShouldRateLimit checks whether a message of the given size should be rate
-// limited, applying both the message-count and byte limits in a single call.
-// Returns true if the message should be dropped/throttled, false if it should
-// be processed.
+// subFloored subtracts n from v, clamped at zero —
+// the by-n analogue of decrementFloored for the byteCount rollback.
+// The same interleaving applies:
+// maybeResetSecond or a concurrent Reset can zero byteCount between the Add(+n) and the rollback,
+// and a plain Add(-n) would then leave a negative count,
+// letting the window admit up to MaxBytesPerSecond + n bytes.
+// Clamping keeps "byteCount >= 0"; a missing increment is skipped (fail-closed).
+func subFloored(v *atomic.Int64, n int64) {
+	for {
+		current := v.Load()
+		if current <= 0 {
+			return
+		}
+		next := current - n
+		if next < 0 {
+			next = 0
+		}
+		if v.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+// ShouldRateLimit checks whether a message of the given size should be rate limited,
+// applying both the message-count and byte limits in a single call.
+// Returns true if the message should be dropped/throttled, false if it should be processed.
 //
-// This convenience is for callers that already know the message size. The
-// logger hot path instead calls AllowMessage (pre-format, cheap) and AllowBytes
-// (post-format, once the size is known) separately, so that byte limiting
-// actually takes effect — calling ShouldRateLimit(0) leaves the byte limit inert.
+// Convenience for callers that already know the message size.
+// The logger hot path instead calls AllowMessage (pre-format, cheap),
+// then AllowBytes (post-format, once the size is known), so byte limiting takes effect;
+// ShouldRateLimit(0) leaves the byte limit inert.
 func (rl *RateLimiter) ShouldRateLimit(msgSize int) bool {
 	if rl == nil || rl.config == nil {
 		return false
@@ -236,8 +248,8 @@ func (rl *RateLimiter) ShouldRateLimit(msgSize int) bool {
 	if rl.config.MaxMessagesPerSecond <= 0 && rl.config.MaxBytesPerSecond <= 0 {
 		return false
 	}
-	// Message gate first; if it drops the message, short-circuit before the
-	// byte gate (matching the original implementation's ordering).
+	// Message gate first;
+	// a dropped message short-circuits before the byte gate (matching the original ordering).
 	return !rl.AllowMessage() || !rl.AllowBytes(msgSize)
 }
 
@@ -256,8 +268,8 @@ func (rl *RateLimiter) handleRateLimited() bool {
 		return counter%int64(samplingRate) != 0
 
 	case RateLimitStrategyThrottle:
-		// For throttle, we'd need blocking behavior which isn't suitable
-		// for the hot path. Fall through to drop behavior.
+		// For throttle, we'd need blocking behavior which isn't suitable for the hot path.
+		// Fall through to drop behavior.
 		fallthrough
 
 	default:
@@ -266,8 +278,7 @@ func (rl *RateLimiter) handleRateLimited() bool {
 	}
 }
 
-// RateLimitStats holds a snapshot of the rate limiter's current state for
-// monitoring.
+// RateLimitStats holds a snapshot of the rate limiter's current state for monitoring.
 type RateLimitStats struct {
 	Tokens            int64 // Current message tokens
 	ByteTokens        int64 // Current byte tokens

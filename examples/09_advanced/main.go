@@ -18,8 +18,8 @@ import (
 // 5. Debug utilities
 // 6. Dynamic-level logging (Log/Logf/LogWith) and package-level WithFields
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Advanced Features ===")
 
@@ -38,9 +38,9 @@ func section1LogSampling() {
 	fmt.Println("1. Log Sampling")
 	fmt.Println("----------------")
 
-	// Start from DefaultSamplingConfig and adjust — Initial messages are
-	// always logged, afterwards only 1 in Thereafter. Tick=1s resets the
-	// budget every second (burst traffic is reduced, steady traffic is not).
+	// Start from DefaultSamplingConfig and adjust — Initial messages are always logged,
+	// afterwards only 1 in Thereafter.
+	// Tick=1s resets the budget every second (burst traffic is reduced, steady traffic is not).
 	sampling := dd.DefaultSamplingConfig()
 	sampling.Initial = 10    // per second: log first 10
 	sampling.Thereafter = 10 // then 1 in 10
@@ -50,7 +50,7 @@ func section1LogSampling() {
 	cfg.Targets = []dd.OutputTarget{dd.ConsoleOutput()}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Simulate high-throughput logging
 	for i := 0; i < 50; i++ {
@@ -83,7 +83,7 @@ func section2FieldValidation() {
 	cfg.FieldValidation = dd.StrictSnakeCaseConfig()
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Valid snake_case fields
 	logger.InfoWith("Valid fields",
@@ -104,7 +104,7 @@ func section2FieldValidation() {
 	}
 
 	customLogger, _ := dd.New(customCfg)
-	defer customLogger.Close()
+	defer func() { _ = customLogger.Close() }() // best-effort cleanup
 
 	customLogger.InfoWith("CamelCase fields",
 		dd.String("userId", "123"),
@@ -151,7 +151,7 @@ func section3LevelResolver() {
 	cfg.LevelResolver = resolver
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Log level is determined dynamically for every entry and IsLevelEnabled
 	logger.Debug("This may or may not show depending on time")
@@ -187,7 +187,7 @@ func section4FatalHandler() {
 	cfg.FatalHandler = customFatalHandler
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Note: We don't call Fatal() here as it would exit the program
 	// In production: logger.Fatal("Critical error") would trigger the handler
@@ -224,7 +224,7 @@ func section5DebugUtilities() {
 
 	// Logger-level debug methods write to configured writers (with filtering)
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	fmt.Println("\nlogger.Text() and logger.JSON():")
 	logger.Text("Processing", "item", 42)
@@ -239,15 +239,14 @@ func section5DebugUtilities() {
 	fmt.Println("  Filtered fmt-style alternatives: dd.Print/Printf (see 07_convenience).")
 }
 
-// Section 6: Dynamic-level logging — Log/Logf/LogWith choose the level at
-// runtime; package-level WithFields attaches persistent fields to the default
-// logger without holding a *Logger.
+// Section 6: Dynamic-level logging — Log/Logf/LogWith choose the level at runtime;
+// package-level WithFields attaches persistent fields to the default logger without holding a *Logger.
 func section6DynamicLevels() {
 	fmt.Println("6. Dynamic-Level Logging")
 	fmt.Println("-------------------------")
 
 	logger, _ := dd.New(dd.DevelopmentConfig())
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Level chosen at runtime instead of by method name (e.g., from config)
 	level := dd.LevelWarn

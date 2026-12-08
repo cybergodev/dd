@@ -35,7 +35,7 @@ func TestNewConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to build logger: %v", err)
 		}
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		logger.Info("test message")
 
@@ -72,7 +72,7 @@ func TestConfigJSON(t *testing.T) {
 }
 
 // TestConfigFileOutput was removed: "File config sets file path" is
-// asserted (with the defaults) by boundary_test.go
+// asserted (with the defaults) by writers_test.go
 // TestOutputTypeConstructors, and "modify rotation settings" only re-checked
 // struct-field assignments.
 
@@ -317,7 +317,7 @@ func TestConfigIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to build: %v", err)
 		}
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		logger.InfoWith("test message", String("key", "value"))
 
@@ -347,7 +347,7 @@ func TestConfigIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to build: %v", err)
 		}
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		logger.Info("test message")
 
@@ -396,7 +396,7 @@ func TestNewMultipleConfigs(t *testing.T) {
 		if err != nil {
 			t.Errorf("Unexpected error with single config: %v", err)
 		}
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 	})
 
 	t.Run("works with no config", func(t *testing.T) {
@@ -404,7 +404,7 @@ func TestNewMultipleConfigs(t *testing.T) {
 		if err != nil {
 			t.Errorf("Unexpected error with no config: %v", err)
 		}
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 	})
 }
 
@@ -455,7 +455,7 @@ func TestOutputTargetResolve(t *testing.T) {
 			// the test binary, and custom rows use caller-owned buffers.
 			if tt.target.Type == OutputFile {
 				if closer, ok := w.(io.Closer); ok {
-					closer.Close()
+					_ = closer.Close() // best-effort cleanup
 				}
 			}
 		})

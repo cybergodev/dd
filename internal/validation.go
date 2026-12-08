@@ -60,9 +60,9 @@ func detectOverlongUTF8(data []byte) bool {
 	for i := 0; i < len(data); i++ {
 		b := data[i]
 
-		// Check for 2-byte sequence starting with 0xC0 or 0xC1
-		// These are ALWAYS overlong encodings since characters 0x00-0x7F
-		// should be single-byte, and 0x80-0xBF require continuation bytes
+		// Check for 2-byte sequence starting with 0xC0 or 0xC1.
+		// These are ALWAYS overlong encodings: characters 0x00-0x7F should be single-byte,
+		// and 0x80-0xBF require continuation bytes.
 		if (b == 0xC0 || b == 0xC1) && i+1 < len(data) {
 			// Check if next byte is a valid continuation byte (0x80-0xBF)
 			if data[i+1]&0xC0 == 0x80 {
@@ -70,9 +70,9 @@ func detectOverlongUTF8(data []byte) bool {
 			}
 		}
 
-		// Check for 3-byte sequence starting with 0xE0
-		// A valid 3-byte sequence starting with 0xE0 must have the second byte >= 0xA0
-		// If second byte is 0x80-0x9F, it's an overlong encoding
+		// Check for 3-byte sequence starting with 0xE0.
+		// A valid 3-byte sequence starting with 0xE0 must have the second byte >= 0xA0.
+		// If second byte is 0x80-0x9F, it's an overlong encoding.
 		if b == 0xE0 && i+2 < len(data) {
 			second := data[i+1]
 			// Check for valid continuation bytes with overlong pattern
@@ -81,14 +81,22 @@ func detectOverlongUTF8(data []byte) bool {
 			}
 		}
 
-		// Check for 4-byte sequence starting with 0xF0
-		// A valid 4-byte sequence starting with 0xF0 must have the second byte >= 0x90
-		// If second byte is 0x80-0x8F, it's an overlong encoding
+		// Check for 4-byte sequence starting with 0xF0.
+		// A valid 4-byte sequence starting with 0xF0 must have the second byte >= 0x90.
+		// If second byte is 0x80-0x8F, it's an overlong encoding.
 		if b == 0xF0 && i+3 < len(data) {
 			second := data[i+1]
 			// Check for valid continuation bytes with overlong pattern
 			if second >= 0x80 && second <= 0x8F &&
 				data[i+2]&0xC0 == 0x80 && data[i+3]&0xC0 == 0x80 {
+				return true
+			}
+		}
+
+		// Obsolete 5/6-byte lead bytes (0xF8-0xFD): removed from UTF-8 by RFC 3629;
+		// anything they encode is overlong by construction.
+		if b >= 0xF8 && b <= 0xFD && i+1 < len(data) {
+			if data[i+1]&0xC0 == 0x80 {
 				return true
 			}
 		}
@@ -98,8 +106,8 @@ func detectOverlongUTF8(data []byte) bool {
 
 // ValidateAndSecurePath validates a file path and returns a cleaned absolute path.
 // It performs security checks to prevent path traversal attacks and other vulnerabilities.
-// All error parameters are caller-provided sentinel errors so that errors.Is() matching
-// works correctly in the calling package.
+// All error parameters are caller-provided sentinel errors,
+// so that errors.Is() matching works correctly in the calling package.
 func ValidateAndSecurePath(path string, maxPathLength int, emptyFilePathErr, nullByteErr, pathTooLongErr, pathTraversalErr, invalidPathErr, overlongErr error) (string, error) {
 	if path == "" {
 		return "", emptyFilePathErr
@@ -109,9 +117,9 @@ func ValidateAndSecurePath(path string, maxPathLength int, emptyFilePathErr, nul
 		return "", nullByteErr
 	}
 
-	// Check for UTF-8 overlong encoding attacks
-	// These can be used to encode path separators and traversal sequences
-	// in non-canonical ways to bypass security checks
+	// Check for UTF-8 overlong encoding attacks.
+	// These can be used to encode path separators and traversal sequences in non-canonical ways,
+	// bypassing security checks.
 	if detectOverlongUTF8([]byte(path)) {
 		return "", overlongErr
 	}
@@ -122,8 +130,8 @@ func ValidateAndSecurePath(path string, maxPathLength int, emptyFilePathErr, nul
 		return "", err
 	}
 
-	// Check for Windows reserved device names
-	// These names are reserved and cannot be used as filenames
+	// Check for Windows reserved device names.
+	// These names are reserved and cannot be used as filenames.
 	if err := validateWindowsReservedName(path); err != nil {
 		return "", err
 	}
@@ -132,15 +140,15 @@ func ValidateAndSecurePath(path string, maxPathLength int, emptyFilePathErr, nul
 		return "", fmt.Errorf("%w (max %d characters)", pathTooLongErr, maxPathLength)
 	}
 
-	// Check for path traversal in the ORIGINAL path before any normalization
-	// This catches patterns like "../secret" or "logs/../../../etc/passwd"
-	// We check both forward and backward slashes for cross-platform safety
+	// Check for path traversal in the ORIGINAL path before any normalization.
+	// This catches patterns like "../secret" or "logs/../../../etc/passwd".
+	// We check both forward and backward slashes for cross-platform safety.
 	if strings.Contains(path, "..") {
 		return "", pathTraversalErr
 	}
 
-	// Check for URL-encoded path traversal attempts
-	// Attackers may use %2e%2e%2f (../), %2e%2e%5c (..\\), or mixed encodings
+	// Check for URL-encoded path traversal attempts.
+	// Attackers may use %2e%2e%2f (../), %2e%2e%5c (..\\), or mixed encodings.
 	decodedPath, err := url.PathUnescape(path)
 	if err != nil {
 		return "", fmt.Errorf("%w: invalid URL encoding", invalidPathErr)
@@ -175,7 +183,7 @@ func ValidateAndSecurePath(path string, maxPathLength int, emptyFilePathErr, nul
 		return "", fmt.Errorf("%w (cleaned path: max %d characters)", pathTooLongErr, maxPathLength)
 	}
 
-	// Additional Windows-specific checks
+	// Additional Windows-specific checks.
 	// These checks prevent attacks like:
 	// - UNC path injection: \\?\, \\.\, etc.
 	// - Drive relative paths: C:..\, D:..\ etc.
@@ -183,8 +191,8 @@ func ValidateAndSecurePath(path string, maxPathLength int, emptyFilePathErr, nul
 	cleanPathLower := strings.ToLower(cleanPath)
 	if strings.HasPrefix(cleanPathLower, "\\\\?\\") ||
 		strings.HasPrefix(cleanPathLower, "\\\\.\\") {
-		// Only allow if the original path was already using these prefixes
-		// This prevents attackers from injecting UNC paths
+		// Only allow if the original path was already using these prefixes.
+		// This prevents attackers from injecting UNC paths.
 		origLower := strings.ToLower(path)
 		if !strings.HasPrefix(origLower, "\\\\?\\") &&
 			!strings.HasPrefix(origLower, "\\\\.\\") {
@@ -192,9 +200,9 @@ func ValidateAndSecurePath(path string, maxPathLength int, emptyFilePathErr, nul
 		}
 	}
 
-	// Note: Symlink checking is done in OpenFile — an lstat gate before the
-	// open plus a SameFile recheck after it — so the check and the open
-	// cannot be separated by a TOCTOU (time-of-check-time-of-use) window.
+	// Symlink checking is done in OpenFile:
+	// an lstat gate before the open plus a SameFile recheck after it,
+	// so the check and the open cannot be separated by a TOCTOU (time-of-check-time-of-use) window.
 	return cleanPath, nil
 }
 
@@ -218,9 +226,14 @@ func validateWindowsReservedName(path string) error {
 	return nil
 }
 
+// isDriveLetterByte reports whether b is an ASCII drive-letter character.
+func isDriveLetterByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
 // validateNoADS checks for Windows Alternate Data Stream patterns.
 // ADS can be used to hide malicious data or bypass security checks.
-// Example: file.log:hidden.exe or file.log:$DATA
+// Example: file.log:hidden.exe or file.log:$DATA.
 func validateNoADS(path string) error {
 	// Check for colon that indicates ADS (but not after a drive letter)
 	// We need to be careful not to flag drive letters like C:
@@ -238,6 +251,10 @@ func validateNoADS(path string) error {
 			if next == '\\' || next == '/' {
 				return nil // This is a drive letter, not ADS
 			}
+		} else if colonIdx == 1 && isDriveLetterByte(path[0]) {
+			// Bare drive reference ("C:") resolves to that drive's current directory —
+			// a path, not an ADS.
+			return nil
 		}
 	}
 
@@ -254,14 +271,17 @@ func validateNoADS(path string) error {
 // Returns nil if the format is valid or empty (empty uses default).
 // Returns an error if the format cannot round-trip a time value.
 //
-// The check uses FIXED probe times rather than time.Now(): render-then-parse
-// is date-sensitive for ambiguous layouts — "1_2" renders June 16 as "616"
-// (unparseable two-digit month) but September 1 as "9 1" (parseable) — so a
-// now()-based check accepted or rejected the same format depending on the
-// calendar day, making Config.Validate flaky by date.
+// The check uses FIXED probe times rather than time.Now():
+// render-then-parse is date-sensitive for ambiguous layouts:
+// "1_2" renders June 16 as "616" (unparseable two-digit month)
+// but September 1 as "9 1" (parseable) —
+// so a now()-based check accepted or rejected the same format depending on the calendar day,
+// making Config.Validate flaky by date.
 func ValidateTimeFormat(format string) error {
 	if format == "" {
-		return nil // Empty format is valid (will use default)
+		// Empty is accepted: the builder substitutes DefaultTimeFormat when IncludeTime is set,
+		// since raw time.Format("") would emit a blank stamp.
+		return nil
 	}
 	for _, probe := range timeFormatProbes {
 		rendered := probe.Format(format)
@@ -276,18 +296,17 @@ func ValidateTimeFormat(format string) error {
 	return nil
 }
 
-// timeFormatProbes are fixed times chosen so ambiguous layouts fail
-// deterministically: a single-digit month with a two-digit day (June 16) and
-// two-digit month/day (November 22), each carrying full clock and zone
-// components so time-bearing layouts are exercised too.
+// timeFormatProbes are fixed times chosen so ambiguous layouts fail deterministically:
+// a single-digit month with a two-digit day (June 16) and two-digit month/day (November 22),
+// each carrying full clock and zone components so time-bearing layouts are exercised too.
 var timeFormatProbes = []time.Time{
 	time.Date(2026, time.June, 16, 15, 4, 5, 0, time.UTC),
 	time.Date(2026, time.November, 22, 3, 4, 5, 0, time.UTC),
 }
 
 // DetectNullByteInjection checks for null byte injection attacks.
-// Null bytes can be used to truncate strings in C-based systems or
-// bypass validation checks that only examine data before the null byte.
+// Null bytes can truncate strings in C-based systems,
+// bypassing validation checks that only examine data before the null byte.
 func DetectNullByteInjection(data []byte) bool {
 	for _, b := range data {
 		if b == 0x00 {
@@ -297,9 +316,8 @@ func DetectNullByteInjection(data []byte) bool {
 	return false
 }
 
-// DetectLog4Shell checks for Log4Shell (CVE-2021-44228) and related
-// JNDI injection attack patterns. These patterns can trigger remote
-// code execution in vulnerable Log4j versions.
+// DetectLog4Shell checks for Log4Shell (CVE-2021-44228) and related JNDI injection attack patterns.
+// These patterns can trigger remote code execution in vulnerable Log4j versions.
 //
 // Patterns detected:
 //   - ${jndi:...} - JNDI lookup
@@ -336,19 +354,17 @@ func DetectLog4Shell(input string) bool {
 		return true
 	}
 
-	// Check for Unicode escape sequences that could spell jndi, ldap, rmi, dns
+	// Check for Unicode escape sequences that could spell jndi, ldap, rmi, dns.
 	// Common escape sequences: \u006a (j), \u006e (n), \u0064 (d), \u0069 (i)
 	if strings.Contains(inputLower, "\\u006a") || strings.Contains(inputLower, "\\u006e") ||
 		strings.Contains(inputLower, "\\u0064") || strings.Contains(inputLower, "\\u0069") ||
 		strings.Contains(inputLower, "\\u006c") || strings.Contains(inputLower, "\\u0072") {
-		// Check if combined with ${ pattern
-		if strings.Contains(input, "${") {
-			return true
-		}
+		// The fast path at function entry already guaranteed "${" is present.
+		return true
 	}
 
-	// Check for default value patterns that could be used for obfuscation
-	// ${::-j} uses default value syntax for character construction
+	// Check for default value patterns that could be used for obfuscation.
+	// ${::-j} uses default value syntax for character construction.
 	if strings.Contains(input, "${:") && strings.Contains(input, ":-") {
 		return true
 	}
@@ -357,13 +373,9 @@ func DetectLog4Shell(input string) bool {
 }
 
 // DetectHomographAttack checks for potential homograph attacks.
-// Homograph attacks use visually similar characters from different
-// Unicode scripts to impersonate legitimate domains or strings.
-//
-// This is a basic detection that checks for:
-//   - Mixed Cyrillic/Latin characters (common spoofing)
-//   - Mixed Greek/Latin characters
-//   - Confusable characters in suspicious contexts
+// Homograph attacks use visually similar characters from different Unicode scripts,
+// impersonating legitimate domains or strings.
+// Detection is basic: mixed Cyrillic/Latin and mixed Greek/Latin text only.
 func DetectHomographAttack(s string) bool {
 	if len(s) == 0 {
 		return false

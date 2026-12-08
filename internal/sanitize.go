@@ -5,8 +5,8 @@ import (
 	"sync"
 )
 
-// HexChars is the shared hex-digit lookup table used by JSON string escaping
-// (internal/json.go) and control-character sanitization (SanitizeControlChars).
+// HexChars is the shared hex-digit lookup table used by JSON string escaping (internal/json.go)
+// and control-character sanitization (SanitizeControlChars).
 const HexChars = "0123456789abcdef"
 
 // zeroBuffer securely zeroes the contents of a bytes.Buffer.
@@ -38,16 +38,16 @@ var sanitizeBufferPool = sync.Pool{
 }
 
 // sanitizeClass classifies each byte for SanitizeControlChars' fast-path scan:
-// one table load replaces the four-comparison branch chain the scan previously
-// evaluated per byte, which matters for large messages (the scan is O(len)).
+// one table load replaces a four-comparison branch chain per byte,
+// which matters for large messages (the scan is O(len)).
 const (
 	sanitizeClassClean byte = iota // plain byte, cannot start anything sanitized
 	sanitizeClassCtrl              // control byte (<0x20 except \t) or DEL: always sanitized
 	sanitizeClassLead              // 0xE2/0xEF: may lead a sanitized Unicode control sequence
 )
 
-// sanitizeClassTable maps every byte to its sanitizeClass. Only ASCII control
-// bytes (excluding \t), DEL, and the two multibyte lead bytes are non-clean.
+// sanitizeClassTable maps every byte to its sanitizeClass.
+// Non-clean bytes: ASCII control (excluding \t), DEL, and the two multibyte lead bytes.
 var sanitizeClassTable = func() (t [256]byte) {
 	for i := 0; i < 0x20; i++ {
 		t[i] = sanitizeClassCtrl
@@ -59,29 +59,29 @@ var sanitizeClassTable = func() (t [256]byte) {
 	return t
 }()
 
-// SanitizeControlChars replaces dangerous control characters with visible escape sequences.
-// This preserves debugging information while preventing log injection attacks.
+// SanitizeControlChars replaces dangerous control characters with visible escape sequences,
+// preserving debugging information while preventing log injection attacks.
 //
-// Allowed control characters: \t (tab) - passed through as-is
-// Newlines and carriage returns: replaced with visible escape sequences (\n → \\n, \r → \\r)
-// to prevent CRLF injection attacks while preserving debug information.
-// Null bytes (\x00) and DEL (127) are removed entirely for security.
-// Other control characters (0x01-0x1F except \t) are replaced with \xNN format.
-// ANSI escape sequences (starting with ESC \x1b) are removed entirely for security.
-// Unicode control characters (ZWSP, directional markers, BOM) are removed for security.
+// Behavior per byte:
+//   - \t (tab) passes through as-is.
+//   - \n and \r become visible escapes (\n → \\n, \r → \\r), preventing CRLF injection.
+//   - Null bytes (\x00) and DEL (127) are removed entirely.
+//   - Other control characters (0x01-0x1F except \t) become \xNN escapes.
+//   - ANSI escape sequences (from ESC \x1b) are removed entirely.
+//   - Unicode control characters (ZWSP, directional markers, BOM) are removed.
 func SanitizeControlChars(message string) string {
 	msgLen := len(message)
 	if msgLen == 0 {
 		return message
 	}
 
-	// Fast path: check if sanitization is needed using string indexing
-	// Avoids []byte allocation when no sanitization is needed
+	// Fast path: check if sanitization is needed using string indexing.
+	// Avoids []byte allocation when no sanitization is needed.
 	//
-	// The lead-byte class carries no length guarantee: a 0xE2/0xEF byte at the
-	// very end of the message (fewer than 3 bytes remaining) heads a truncated
-	// sequence the slow path keeps as-is, so only a complete 3-byte window
-	// triggers sanitization.
+	// The lead-byte class carries no length guarantee:
+	// a 0xE2/0xEF byte at the very end of the message (fewer than 3 bytes remaining)
+	// heads a truncated sequence the slow path keeps as-is,
+	// so only a complete 3-byte window triggers sanitization.
 	needsSanitization := false
 scan:
 	for i := 0; i < msgLen; i++ {
@@ -119,17 +119,24 @@ scan:
 			// ESC character - skip the entire ANSI escape sequence
 			i += skipAnsiSequenceString(message, i+1)
 			continue
-		case b == 0xEF && i+2 < msgLen:
+		// SECURITY: the 0xE2/0xEF cases below require two continuation bytes (0x80-0xBF).
+		// A stray leading byte not followed by them is invalid UTF-8,
+		// and must not swallow the next bytes as a 3-byte unit —
+		// that would hide a control byte ("\xe2\n", "\xe2\x1b[31m") from its own sanitizing branch,
+		// and re-enable CRLF/ANSI injection.
+		// Such a byte simply falls through to the default branch (ordinary pass-through).
+		case b == 0xEF && i+2 < msgLen &&
+			message[i+1]&0xC0 == 0x80 && message[i+2]&0xC0 == 0x80:
 			// Check for BOM: EF BB BF (U+FEFF)
 			if message[i+1] == 0xBB && message[i+2] == 0xBF {
 				i += 2
 				continue
 			}
-			// Non-BOM 0xEF sequence: keep all 3 bytes as a unit
-			// Consistent with 0xE2 handling and correct for invalid UTF-8
+			// Valid 3-byte sequence: keep all bytes as a unit
 			result = append(result, b, message[i+1], message[i+2])
 			i += 2
-		case b == 0xE2 && i+2 < msgLen:
+		case b == 0xE2 && i+2 < msgLen &&
+			message[i+1]&0xC0 == 0x80 && message[i+2]&0xC0 == 0x80:
 			// Check for Unicode control characters
 			if isUnicodeControlSequence(message[i+1], message[i+2]) {
 				i += 2
@@ -154,10 +161,15 @@ scan:
 	// Convert to string before returning buffer to pool
 	resultStr := string(result)
 
-	// SECURITY: Zero buffer contents before returning to pool
-	// This prevents sensitive data from remaining in pooled memory
+	// SECURITY: Zero buffer contents before returning to pool,
+	// preventing sensitive data from remaining in pooled memory.
 	zeroSlice(resultPtr)
-	sanitizeBufferPool.Put(resultPtr)
+	// Cap-gated return, matching the debug-buffer pool:
+	// a message near MaxMessageSize would otherwise park an equally large buffer in the pool,
+	// for the process lifetime (contents zeroed — a memory-retention issue, not a data-leak one).
+	if cap(*resultPtr) <= MaxDebugBufferSize {
+		sanitizeBufferPool.Put(resultPtr)
+	}
 
 	return resultStr
 }
@@ -257,8 +269,8 @@ func skipAnsiSequenceString(data string, start int) int {
 		return skip
 	}
 
-	// Other single-character sequences: ESC followed by one byte in 0x20-0x5F
-	// (Fe/Fs sequences per ECMA-48). Anything else is consumed as a single
-	// byte too — one ESC byte on its own is already inert once dropped.
+	// Other single-character sequences: ESC followed by one byte in 0x20-0x5F (Fe/Fs per ECMA-48).
+	// Anything else is consumed as a single byte too —
+	// one ESC byte on its own is already inert once dropped.
 	return 1
 }

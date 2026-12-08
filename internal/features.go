@@ -1,24 +1,23 @@
 package internal
 
-// This file implements per-pattern necessary-condition gating for the
-// sensitive-data filter's regex sweep. On messages that merely "could contain"
-// sensitive data (see couldContainSensitiveData — any digits, '@', "://",
-// credential keyword, ...), the filter otherwise runs every registered pattern's
-// MatchString, which pprof showed was ~95% of CPU on formatted logging.
+// This file implements per-pattern necessary-condition gating for the sensitive-data filter:
+// on messages that merely "could contain" sensitive data (see couldContainSensitiveData —
+// any digits, '@', "://", credential keyword, ...),
+// the filter otherwise runs every registered pattern's MatchString,
+// which pprof showed was ~95% of CPU on formatted logging.
 //
-// ScanMessageFeatures extracts cheap structural features from the input in a
-// single pass, and each built-in pattern carries a PatternGate describing
-// features any match must imply. A pattern whose gate rejects the features
-// cannot match, so its regex scan is skipped entirely.
+// ScanMessageFeatures extracts cheap structural features from the input in a single pass,
+// and each built-in pattern carries a PatternGate describing features any match must imply.
+// A pattern whose gate rejects the features cannot match, so its regex scan is skipped entirely.
 //
-// SECURITY: a gate is only allowed to reject when the condition is *necessary*
-// for a match — i.e. gate ⊇ matches. An overly strict gate would silently
-// disable redaction (a security hole); an overly loose one only costs
-// performance. When in doubt, leave a condition out. Pattern-gate soundness is
-// enforced by TestPatternGateEquivalence (curated corpus + randomized inputs).
+// SECURITY: a gate is only allowed to reject when the condition is *necessary* for a match —
+// i.e. gate ⊇ matches. An overly strict gate would silently disable redaction (a security hole);
+// an overly loose one only costs performance. When in doubt, leave a condition out.
+// Pattern-gate soundness is enforced by TestPatternGateEquivalence,
+// with a curated corpus and randomized inputs.
 
-// MessageFeatures holds the structural features of a message, extracted in one
-// pass by ScanMessageFeatures. It is consumed by PatternGate.Allows.
+// MessageFeatures holds the structural features of a message,
+// extracted in one pass by ScanMessageFeatures and consumed by PatternGate.Allows.
 type MessageFeatures struct {
 	DigitTotal     int    // total ASCII digit count
 	DigitRun       int    // longest run of consecutive ASCII digits
@@ -32,8 +31,8 @@ type MessageFeatures struct {
 	Literals       uint64 // literal token group bits present (case-sensitive)
 }
 
-// PatternGate is a set of conditions that must ALL hold for the gated pattern
-// to possibly match. The zero value never rejects (pattern always runs).
+// PatternGate is a set of conditions that must ALL hold for the gated pattern to possibly match.
+// The zero value never rejects (pattern always runs).
 type PatternGate struct {
 	MinDigits     int    // minimum total digit count required by a match
 	MinDigitRun   int    // minimum longest digit run required by a match
@@ -47,19 +46,19 @@ type PatternGate struct {
 	Literals      uint64 // match requires a literal token from one of these groups
 }
 
-// Allows reports whether input with the given features could still match the
-// gated pattern. false means the pattern provably cannot match.
+// Allows reports whether input with the given features could still match the gated pattern.
+// false means the pattern provably cannot match.
 //
-// The receiver is a pointer on purpose: Filter's pattern loop calls this once
-// per registered pattern per message, and a value receiver copied the whole
-// ~56-byte gate struct each call — pprof attributed the MOVUPS copy alone to
-// ~13% of formatted-logging CPU. Callers pass addressable slice elements, so
-// the method set change is invisible at the call sites.
+// The receiver is a pointer on purpose:
+// Filter's pattern loop calls it once per registered pattern per message,
+// and a value receiver copied the whole ~56-byte gate struct on each call —
+// pprof attributed the MOVUPS copy alone to ~13% of formatted-logging CPU.
+// Callers pass addressable slice elements, so the method-set change is invisible at the call sites.
 func (g *PatternGate) Allows(f MessageFeatures) bool {
-	// Fast rejection: a pattern requiring a keyword or literal token can never
-	// match a message carrying none — one branch stands in for the full check
-	// for the majority of patterns on token-free messages (profiling showed
-	// the per-pattern Allows calls were the next-hot cost after the token scan).
+	// Fast rejection: for a message carrying no keyword or literal token,
+	// a pattern requiring one can never match;
+	// one branch stands in for the full check for the majority of patterns on token-free messages.
+	// Profiling showed the per-pattern Allows calls were the next-hot cost after the token scan.
 	if (g.Keywords != 0 || g.Literals != 0) && f.Keywords == 0 && f.Literals == 0 {
 		return false
 	}
@@ -82,9 +81,9 @@ func (g *PatternGate) Allows(f MessageFeatures) bool {
 	return true
 }
 
-// Keyword group bits. Each group is a set of keywords such that every keyword
-// alternation in the gated patterns that references the group has all of its
-// alternatives implied by at least one keyword in the group (any-of semantics).
+// Keyword group bits. Each group is a set of keywords with any-of semantics:
+// if a gated pattern's keyword alternation references the group,
+// every one of its alternatives is implied by at least one keyword in the group.
 const (
 	kwCredentials uint64 = 1 << iota // password/passwd/pwd/secret/token/bearer/...
 	kwCard                           // card / credit card
@@ -103,8 +102,8 @@ const (
 	kwBio                            // fingerprint / face / biometric / bio hash
 )
 
-// gateKeywords maps keyword-group bits to the keywords that set them. Keywords
-// are matched case-insensitively as substrings.
+// gateKeywords maps keyword-group bits to the keywords that set them.
+// Keywords are matched case-insensitively as substrings.
 var gateKeywords = []struct {
 	bit     uint64
 	keyword string
@@ -137,12 +136,11 @@ var gateKeywords = []struct {
 
 	{kwPassport, "passport"},
 
-	// SECURITY: "dl" covers the separator-less/hyphenated spellings of
-	// dl[_-]?number (dlnumber, dl-number, dl_number) that the underscore-only
-	// keywords miss — a missing form here silently disables that pattern's
-	// redaction (see TestPatternGateEquivalence). Same for "insurance" below
-	// (social-insurance-number) and "fp" in kwBio (fpid). Widening a gate
-	// costs only performance, never soundness.
+	// SECURITY: "dl" covers the dl[_-]?number spellings — dlnumber, dl-number, dl_number —
+	// that the underscore-only keywords miss.
+	// A missing form here silently disables that pattern's redaction (see TestPatternGateEquivalence).
+	// Same for "insurance" below (social-insurance-number) and "fp" in kwBio (fpid).
+	// Widening a gate costs only performance, never soundness.
 	{kwLicense, "driver"}, {kwLicense, "license"}, {kwLicense, "dl_number"},
 	{kwLicense, "dl-number"}, {kwLicense, "dl"},
 
@@ -158,8 +156,8 @@ var gateKeywords = []struct {
 	{kwBio, "fp"},
 }
 
-// Literal token group bits. Each group's tokens are case-sensitive substrings
-// that any match of the gated patterns must contain.
+// Literal token group bits. Each group's tokens are case-sensitive substrings,
+// any of which a match of the gated patterns must contain.
 const (
 	litAKIA    uint64 = 1 << iota // "AKIA" / "ASIA"
 	litAIza                       // "AIza"
@@ -236,9 +234,9 @@ func lowerASCII(c byte) byte {
 }
 
 // ScanMessageFeatures extracts MessageFeatures from input in a single pass,
-// followed by indexed keyword and literal scans. It is only invoked on inputs
-// that passed the couldContainSensitiveData gate, where the alternative is the
-// full regex sweep.
+// followed by indexed keyword and literal scans.
+// It is only invoked on inputs that passed the couldContainSensitiveData gate,
+// where the alternative is the full regex sweep.
 func ScanMessageFeatures(input string) MessageFeatures {
 	var f MessageFeatures
 	run := 0
@@ -274,13 +272,12 @@ func ScanMessageFeatures(input string) MessageFeatures {
 	return f
 }
 
-// scanTokens returns the OR of keyword-group bits and literal-group bits
-// present in input, in a single pass over the input: at each position only
-// the tokens whose first TWO bytes can continue there are compared (keywords
-// case-insensitively, literals case-sensitively; see SecondByteIndex). This
-// replaces two separate passes — one indexed keyword scan plus sixteen
-// strings.Contains calls for the literals — which together were the bulk of
-// ScanMessageFeatures' cost.
+// scanTokens returns the OR of keyword-group bits and literal-group bits present in input,
+// in a single pass over the input:
+// at each position, only the tokens whose first TWO bytes can continue there are compared:
+// keywords case-insensitively, literals case-sensitively (see SecondByteIndex).
+// This replaces two passes — one indexed keyword scan plus a strings.Contains call per literal —
+// which together were the bulk of ScanMessageFeatures' cost.
 func scanTokens(input string) (keywords, literals uint64) {
 	n := len(input)
 	// Every token is at least two bytes, so the last byte can never start one.
@@ -314,8 +311,9 @@ func scanTokens(input string) (keywords, literals uint64) {
 	return keywords, literals
 }
 
-// matchKeywordAt reports whether input[pos:] starts with kw, comparing
-// case-insensitively for ASCII letters. Both sides are lowercase keywords.
+// matchKeywordAt reports whether input[pos:] starts with kw,
+// comparing case-insensitively for ASCII letters.
+// kw is a lowercase keyword from the table; input is raw text, folded per byte at comparison time.
 func matchKeywordAt(input string, pos int, kw string) bool {
 	for j := 0; j < len(kw); j++ {
 		if lowerASCII(input[pos+j]) != kw[j] {

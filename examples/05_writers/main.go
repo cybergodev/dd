@@ -20,8 +20,8 @@ import (
 // 5. Dynamic writer management
 // 6. Error handling
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Writers Management ===")
 
@@ -51,14 +51,14 @@ func section1FileWriter() {
 		fmt.Printf("Failed: %v\n", err)
 		return
 	}
-	defer fileWriter.Close()
+	defer func() { _ = fileWriter.Close() }() // best-effort cleanup
 
 	// Use with logger
 	cfg := dd.DefaultConfig()
 	cfg.Targets = []dd.OutputTarget{dd.CustomOutput(fileWriter)}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	logger.Info("Direct file writer output")
 
@@ -66,8 +66,9 @@ func section1FileWriter() {
 	fmt.Println()
 }
 
-// Section 2: Rotation in action - write past MaxSizeMB and watch the
-// backup files appear (rotate.log -> rotate_log_1.log, rotate_log_2.log, ...)
+// Section 2:
+// Rotation in action - write past MaxSizeMB and watch the backup files appear (rotate.log -> rotate_log_1.log,
+// rotate_log_2.log, ...)
 func section2Rotation() {
 	fmt.Println("2. Rotation in Action")
 	fmt.Println("----------------------")
@@ -90,7 +91,7 @@ func section2Rotation() {
 	cfg.Targets = []dd.OutputTarget{dd.CustomOutput(fw)}
 
 	logger, _ := dd.New(cfg)
-	defer fw.Close() // no-op if the logger below already closed it
+	defer func() { _ = fw.Close() }() // no-op if the logger below already closed it (best-effort)
 
 	// ~600-byte lines x 4000 = ~2.4MB -> rotations at ~1MB and ~2MB
 	payload := strings.Repeat("d", 512)
@@ -98,8 +99,8 @@ func section2Rotation() {
 		logger.Infof("rotation demo %04d %s", i, payload)
 	}
 
-	// Close before listing so sizes are final: on Windows the directory
-	// entry of a still-open file can report a stale size.
+	// Close before listing so sizes are final:
+	// on Windows the directory entry of a still-open file can report a stale size.
 	_ = logger.Close()
 
 	entries, err := os.ReadDir("logs")
@@ -128,7 +129,7 @@ func section3BufferedWriter() {
 		fmt.Printf("Failed: %v\n", err)
 		return
 	}
-	defer fileWriter.Close()
+	defer func() { _ = fileWriter.Close() }() // best-effort cleanup
 
 	// Wrap with buffer (default 1KB buffer, 100ms flush interval)
 	bufferedWriter, err := dd.NewBufferedWriter(fileWriter, dd.DefaultBufferedWriterConfig())
@@ -136,13 +137,13 @@ func section3BufferedWriter() {
 		fmt.Printf("Failed: %v\n", err)
 		return
 	}
-	defer bufferedWriter.Close() // IMPORTANT: Always call Close to flush!
+	defer func() { _ = bufferedWriter.Close() }() // IMPORTANT: Always call Close to flush! (best-effort)
 
 	cfg := dd.DefaultConfig()
 	cfg.Targets = []dd.OutputTarget{dd.CustomOutput(bufferedWriter)}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// High-throughput logging
 	start := time.Now()
@@ -169,22 +170,22 @@ func section4MultiWriter() {
 		fmt.Printf("Failed to create file writer: %v\n", err)
 		return
 	}
-	defer fileWriter.Close()
+	defer func() { _ = fileWriter.Close() }() // best-effort cleanup
 	multiWriter := dd.NewMultiWriter(os.Stdout, fileWriter)
 
 	cfg := dd.DefaultConfig()
 	cfg.Targets = []dd.OutputTarget{dd.CustomOutput(multiWriter)}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	logger.Info("This appears in BOTH console and file")
 	logger.InfoWith("Structured data",
 		dd.String("source", "multiwriter"),
 	)
 
-	// MultiWriter also supports dynamic membership (deduplicated: adding an
-	// already-registered writer is a no-op)
+	// MultiWriter also supports dynamic membership (deduplicated:
+	// adding an already-registered writer is a no-op)
 	extra, err := os.Create("logs/multi-extra.log")
 	if err != nil {
 		fmt.Printf("Failed to create extra file: %v\n", err)
@@ -197,10 +198,10 @@ func section4MultiWriter() {
 	}
 	logger.Info("Now on THREE outputs (console + file + extra)")
 
-	// Remove it again so this demo alone owns the extra file's lifecycle
+	// Remove it again so this demo alone owns the extra file's lifecycle,
 	// (the logger's Close would otherwise close it via MultiWriter.Close)
-	multiWriter.RemoveWriter(extra)
-	_ = extra.Close() // best-effort cleanup: demo owns the file now
+	_ = multiWriter.RemoveWriter(extra) // no meaningful recovery for a test call
+	_ = extra.Close()                   // best-effort cleanup: demo owns the file now
 
 	fmt.Println()
 }
@@ -211,7 +212,7 @@ func section5DynamicManagement() {
 	fmt.Println("-----------------------------")
 
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	fmt.Printf("Initial writers: %d\n", logger.WriterCount())
 
@@ -222,7 +223,7 @@ func section5DynamicManagement() {
 		return
 	}
 	// The writer outlives AddWriter/RemoveWriter — close it ourselves
-	defer fileWriter.Close()
+	defer func() { _ = fileWriter.Close() }() // best-effort: writer outlives AddWriter/RemoveWriter
 
 	if err := logger.AddWriter(fileWriter); err != nil {
 		fmt.Printf("Failed to add writer: %v\n", err)
@@ -233,7 +234,7 @@ func section5DynamicManagement() {
 	logger.Info("Goes to console + file")
 
 	// Remove writer
-	logger.RemoveWriter(fileWriter)
+	_ = logger.RemoveWriter(fileWriter) // no meaningful recovery for a test call
 	fmt.Printf("After removing file: %d writers\n", logger.WriterCount())
 
 	// Logger state inspection
@@ -256,7 +257,7 @@ func section6WriterErrors() {
 	}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Override the handler at runtime
 	logger.SetWriteErrorHandler(func(w io.Writer, err error) {
@@ -272,8 +273,8 @@ func section6WriterErrors() {
 	fmt.Println("  Errors captured by handler")
 }
 
-// failingWriter is an io.Writer that always returns an error, used to
-// demonstrate WriteErrorHandler invocation.
+// failingWriter is an io.Writer that always returns an error,
+// used to demonstrate WriteErrorHandler invocation.
 type failingWriter struct{}
 
 func (failingWriter) Write(p []byte) (int, error) {

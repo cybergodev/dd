@@ -19,8 +19,8 @@ import (
 // 6. Clone for multiple loggers
 // 7. Configure package-level functions with InitDefault
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Configuration ===")
 
@@ -50,21 +50,21 @@ func section1BasicConfig() {
 	// cfg.IncludeTime = false  // omit timestamps entirely
 	// cfg.IncludeLevel = false // omit the level tag
 
-	// Validate before New() to catch config errors early
-	// (New() validates too, but this separates config bugs from I/O failures)
+	// Validate before New() to catch config errors early (New() validates too,
+	// but this separates config bugs from I/O failures)
 	if err := cfg.Validate(); err != nil {
 		fmt.Printf("Invalid config: %v\n", err)
 		return
 	}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	logger.Debug("Direct field modification with autocomplete")
 
 	// Simple: dd.New() uses defaults
 	simpleLogger, _ := dd.New()
-	defer simpleLogger.Close()
+	defer func() { _ = simpleLogger.Close() }() // best-effort cleanup
 	simpleLogger.Info("No config needed - uses defaults")
 
 	fmt.Println()
@@ -77,17 +77,17 @@ func section2Presets() {
 
 	// Development: Debug level, text format, caller info
 	devLogger, _ := dd.New(dd.DevelopmentConfig())
-	defer devLogger.Close()
+	defer func() { _ = devLogger.Close() }() // best-effort cleanup
 	devLogger.Debug("Development mode - verbose output")
 
 	// JSON: Debug level, JSON format, structured for production
 	jsonLogger, _ := dd.New(dd.JSONConfig())
-	defer jsonLogger.Close()
+	defer func() { _ = jsonLogger.Close() }() // best-effort cleanup
 	jsonLogger.Info("JSON format ready for log aggregation")
 
 	// Production: Info level, JSON format, RFC3339 timestamps
 	prodLogger, _ := dd.New(dd.ProductionConfig())
-	defer prodLogger.Close()
+	defer func() { _ = prodLogger.Close() }() // best-effort cleanup
 	prodLogger.Info("Production preset - Info level JSON output")
 
 	fmt.Println()
@@ -102,7 +102,7 @@ func section3OutputTargets() {
 	consoleCfg := dd.DefaultConfig()
 	consoleCfg.Targets = []dd.OutputTarget{dd.ConsoleOutput()}
 	consoleLogger, _ := dd.New(consoleCfg)
-	defer consoleLogger.Close()
+	defer func() { _ = consoleLogger.Close() }() // best-effort cleanup
 	consoleLogger.Info("Console only - no file")
 
 	// Dual output: console AND file in one logger
@@ -113,7 +113,7 @@ func section3OutputTargets() {
 		dd.FileOutput(dd.DefaultLogPath),
 	}
 	dualLogger, _ := dd.New(dualCfg)
-	defer dualLogger.Close()
+	defer func() { _ = dualLogger.Close() }() // best-effort cleanup
 	dualLogger.Info("Appears in BOTH console and file")
 
 	fmt.Println()
@@ -134,7 +134,7 @@ func section4FileRotation() {
 	cfg.Targets = []dd.OutputTarget{fileTarget}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	logger.InfoWith("File rotation configured",
 		dd.Int("max_size_mb", 100),
@@ -166,7 +166,7 @@ func section5JSONCustomization() {
 	cfg.JSON.Indent = "  "
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	logger.InfoWith("Custom JSON format",
 		dd.String("service", "user-api"),
@@ -191,7 +191,7 @@ func section6Clone() {
 	appCfg.Level = dd.LevelInfo
 	appCfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/app.log")}
 	appLogger, _ := dd.New(appCfg)
-	defer appLogger.Close()
+	defer func() { _ = appLogger.Close() }() // best-effort cleanup
 
 	// Clone for audit logs (larger size)
 	auditCfg := baseCfg.Clone()
@@ -201,14 +201,14 @@ func section6Clone() {
 	auditTarget.MaxBackups = 50
 	auditCfg.Targets = []dd.OutputTarget{auditTarget}
 	auditLogger, _ := dd.New(auditCfg)
-	defer auditLogger.Close()
+	defer func() { _ = auditLogger.Close() }() // best-effort cleanup
 
 	// Clone for error logs (errors only)
 	errCfg := baseCfg.Clone()
 	errCfg.Level = dd.LevelError
 	errCfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/errors.log")}
 	errLogger, _ := dd.New(errCfg)
-	defer errLogger.Close()
+	defer func() { _ = errLogger.Close() }() // best-effort cleanup
 
 	appLogger.InfoWith("Application started",
 		dd.Int("pid", os.Getpid()),
@@ -245,8 +245,8 @@ func section7InitDefault() {
 	dd.Debug("No caller info - DynamicCaller=false")
 	dd.Info("Package-level function with custom config")
 
-	// Re-enable caller info (discard is safe: this config already passed
-	// validation on the first InitDefault call above)
+	// Re-enable caller info (discard is safe:
+	// this config already passed validation on the first InitDefault call above)
 	cfg.DynamicCaller = true
 	_ = dd.InitDefault(cfg)
 

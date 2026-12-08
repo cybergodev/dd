@@ -1,3 +1,9 @@
+// Package internal provides the unexported implementation details of the dd logger:
+// field storage, JSON/text formatting, sensitive-data patterns and filtering helpers,
+// caller capture, file rotation, rate limiting, and buffer sanitization.
+//
+// This package is internal to github.com/cybergodev/dd;
+// its API is not part of the public interface and may change at any time.
 package internal
 
 import (
@@ -34,10 +40,10 @@ func MapKeyToString(key reflect.Value) string {
 // DefaultJSONIndent is the default indentation string for JSON output.
 const DefaultJSONIndent = "  "
 
-// JSONFieldName returns the output name for a struct field: the name portion of
-// its `json` struct tag when present (options after the comma are ignored, and
-// the "-" drop marker keeps the Go field name), otherwise the Go field name.
-// Shared by ConvertValue and the root package's recursive sensitive-data filter
+// JSONFieldName returns the output name for a struct field:
+// the name portion of its `json` tag when present (options after the comma are ignored),
+// the Go field name otherwise (a "-" drop marker also keeps it).
+// Shared by ConvertValue and the root package's recursive sensitive-data filter,
 // so both honor identical tag semantics.
 func JSONFieldName(field reflect.StructField) string {
 	name := field.Name
@@ -61,10 +67,13 @@ const MaxConvertDepth = 100
 type LogFormat int8
 
 const (
+	// LogFormatText is the plain-text LogFormat.
 	LogFormatText LogFormat = iota
+	// LogFormatJSON is the JSON LogFormat.
 	LogFormatJSON
 )
 
+// String implements fmt.Stringer, returning "text", "json", or "unknown" for invalid values.
 func (f LogFormat) String() string {
 	switch f {
 	case LogFormatText:
@@ -76,13 +85,19 @@ func (f LogFormat) String() string {
 	}
 }
 
+// LogLevel is the severity level of a log message.
 type LogLevel int8
 
 const (
+	// LevelDebug is the debug severity level (most verbose).
 	LevelDebug LogLevel = iota
+	// LevelInfo is the informational severity level.
 	LevelInfo
+	// LevelWarn is the warning severity level.
 	LevelWarn
+	// LevelError is the error severity level.
 	LevelError
+	// LevelFatal is the fatal severity level (most severe).
 	LevelFatal
 )
 
@@ -95,6 +110,7 @@ var levelStrings = [5]string{
 	"FATAL",
 }
 
+// String implements fmt.Stringer, returning the uppercase level name or "UNKNOWN" when invalid.
 func (l LogLevel) String() string {
 	if l >= 0 && int(l) < len(levelStrings) {
 		return levelStrings[l]
@@ -102,10 +118,12 @@ func (l LogLevel) String() string {
 	return "UNKNOWN"
 }
 
+// IsValid reports whether l is one of the defined levels (LevelDebug through LevelFatal).
 func (l LogLevel) IsValid() bool {
 	return l >= LevelDebug && l <= LevelFatal
 }
 
+// JSONFieldNames holds the output field names for JSON-formatted log entries.
 type JSONFieldNames struct {
 	Timestamp string
 	Level     string
@@ -114,6 +132,7 @@ type JSONFieldNames struct {
 	Fields    string
 }
 
+// IsComplete reports whether all five field names are non-empty; a nil receiver reports false.
 func (j *JSONFieldNames) IsComplete() bool {
 	return j != nil &&
 		j.Timestamp != "" &&
@@ -123,10 +142,17 @@ func (j *JSONFieldNames) IsComplete() bool {
 		j.Fields != ""
 }
 
+// JSONOptions configures JSON output formatting.
 type JSONOptions struct {
+	// PrettyPrint indents each JSON entry over multiple lines for human reading
+	// (development consoles). Multi-line entries are NOT valid JSON Lines:
+	// do not enable it for file targets consumed line-by-line (aggregators,
+	// parsers) — keep the default compact form there.
 	PrettyPrint bool
-	Indent      string
-	FieldNames  *JSONFieldNames
+	// Indent is the PrettyPrint indentation string.
+	Indent string
+	// FieldNames overrides the JSON member names of a log entry.
+	FieldNames *JSONFieldNames
 }
 
 // IsComplexValue checks if a field value is a complex type that should be JSON-formatted.
@@ -151,8 +177,8 @@ func IsComplexValue(v any) bool {
 	case time.Time, time.Duration:
 		return false
 
-	// Pointer types - must be before interface types to avoid being shadowed
-	// These specific pointer types implement fmt.Stringer, so they must come first
+	// Pointer types - must be before interface types to avoid being shadowed.
+	// These specific pointer types implement fmt.Stringer, so they must come first.
 	case *time.Time:
 		return false
 
@@ -163,9 +189,9 @@ func IsComplexValue(v any) bool {
 	case *interface{ String() string }:
 		return false
 
-	// Types with String() method - use their formatting
-	// Note: fmt.Stringer is equivalent to interface{ String() string }
-	// This must come AFTER specific pointer types that implement Stringer
+	// Types with String() method - use their formatting.
+	// Note: fmt.Stringer is equivalent to interface{ String() string }.
+	// This must come AFTER specific pointer types that implement Stringer.
 	case fmt.Stringer:
 		return false
 
@@ -205,7 +231,7 @@ func IsComplexValue(v any) bool {
 	kind := val.Kind()
 
 	// Handle pointers
-	if kind == reflect.Ptr {
+	if kind == reflect.Pointer {
 		if val.IsNil() {
 			return false
 		}
@@ -226,9 +252,9 @@ func IsComplexValue(v any) bool {
 	}
 }
 
-// ConvertValue converts any value to a JSON-serializable format.
-// This is used for debug visualization and complex value formatting.
-// The function has a maximum recursion depth to prevent stack overflow.
+// ConvertValue converts any value to a JSON-serializable format,
+// for debug visualization and complex value formatting.
+// Recursion is capped at MaxConvertDepth to prevent stack overflow.
 func ConvertValue(v any) any {
 	return convertValueWithDepth(v, 0)
 }
@@ -251,7 +277,7 @@ func convertValueWithDepth(v any, depth int) any {
 	}
 
 	// Handle pointers
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		if val.IsNil() {
 			return nil
 		}
@@ -290,29 +316,15 @@ func convertValueWithDepth(v any, depth int) any {
 
 	default:
 		// Handle special common types
-		if val.CanInterface() {
-			iface := val.Interface()
-			switch v := iface.(type) {
-			case error:
-				if v == nil {
-					return nil
-				}
-				// SEC-003: user Error method — ConvertValue also feeds the debug
-				// Text/JSON helpers, which run outside any recover.
-				return SafeErrorString(v)
-			case time.Time:
-				return v.Format(time.RFC3339)
-			case time.Duration:
-				return v.String()
-			case fmt.Stringer:
-				// SEC-003: user String method, same rationale as error above.
-				return SafeStringerString(v)
-			}
+		if converted, ok := convertSpecialValue(val); ok {
+			return converted
 		}
 
 		// Try JSON marshaling as fallback
 		if val.CanInterface() {
-			if data, err := json.Marshal(val.Interface()); err == nil {
+			// SEC-003: named complex/unsafe-pointer types can carry a user MarshalJSON,
+			// so the marshal must be panic-safe.
+			if data, err := SafeJSONMarshal(val.Interface()); err == nil {
 				var result any
 				if json.Unmarshal(data, &result) == nil {
 					return result
@@ -322,6 +334,33 @@ func convertValueWithDepth(v any, depth int) any {
 
 		return fmt.Sprintf("<%s:%v>", val.Type().String(), val)
 	}
+}
+
+// convertSpecialValue renders the well-known types (error, time.Time,
+// time.Duration, fmt.Stringer) with their canonical representations.
+// Single copy shared by convertValueWithDepth's default branch and convertStructWithDepth,
+// so the two cannot drift apart.
+func convertSpecialValue(val reflect.Value) (any, bool) {
+	if !val.CanInterface() {
+		return nil, false
+	}
+	switch v := val.Interface().(type) {
+	case error:
+		if v == nil {
+			return nil, true
+		}
+		// SEC-003: user Error method —
+		// ConvertValue also feeds the debug Text/JSON helpers, which run outside any recover.
+		return SafeErrorString(v), true
+	case time.Time:
+		return v.Format(time.RFC3339), true
+	case time.Duration:
+		return v.String(), true
+	case fmt.Stringer:
+		// SEC-003: user String method, same rationale as error above.
+		return SafeStringerString(v), true
+	}
+	return nil, false
 }
 
 func convertSliceWithDepth(val reflect.Value, depth int) any {
@@ -372,24 +411,8 @@ func convertStructWithDepth(val reflect.Value, depth int) any {
 	typ := val.Type()
 
 	// Handle special types
-	if val.CanInterface() {
-		iface := val.Interface()
-		switch v := iface.(type) {
-		case error:
-			if v == nil {
-				return nil
-			}
-			// SEC-003: user Error method — ConvertValue also feeds the debug
-			// Text/JSON helpers, which run outside any recover.
-			return SafeErrorString(v)
-		case time.Time:
-			return v.Format(time.RFC3339)
-		case time.Duration:
-			return v.String()
-		case fmt.Stringer:
-			// SEC-003: user String method, same rationale as error above.
-			return SafeStringerString(v)
-		}
+	if converted, ok := convertSpecialValue(val); ok {
+		return converted
 	}
 
 	result := make(map[string]any)

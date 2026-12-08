@@ -1,4 +1,4 @@
-# DD - 高性能 Go 日志库
+# DD - Go 结构化日志库
 
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![Documentation](https://img.shields.io/badge/docs-cybergo.dev-blue.svg)](https://www.cybergo.dev/dd)
@@ -6,25 +6,25 @@
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Security](https://img.shields.io/badge/security-policy-blue.svg)](SECURITY.md)
 
-一个生产级高性能 Go 日志库，零外部依赖，专为现代云原生应用设计。
+一个线程安全的 Go 结构化日志库，零外部依赖：文本/JSON 输出、内置敏感数据过滤、文件轮转、HMAC 签名审计日志。
 
 **[English Documentation](README.md)** | **[www.cybergo.dev/dd](https://www.cybergo.dev/dd)**
 
 ---
 
-## 核心特性
+## 特性
 
 | 特性 | 说明 |
 |------|------|
-| **高性能** | 简单日志零分配，缓冲池复用，无锁读取 |
-| **线程安全** | 原子操作 + 无锁设计，完全并发安全 |
-| **内置安全** | 敏感数据过滤、注入攻击防护、日志速率限制 |
-| **结构化日志** | 类型安全字段、JSON/文本格式，可自定义字段名 |
-| **智能轮转** | 按大小自动轮转、自动压缩、自动清理 |
-| **审计日志** | 安全事件审计，支持 HMAC 完整性签名 |
+| **线程安全** | 所有方法可并发使用；热路径无锁读取 |
+| **热路径零分配** | 缓冲池复用，简单/结构化/JSON 日志均为 0 次分配 |
+| **结构化日志** | 类型安全字段构造器、文本/JSON 格式、可自定义 JSON 字段名 |
+| **敏感数据过滤** | 69 个内置模式（凭据、银行卡、令牌、JNDI/Log4Shell），支持自定义正则 |
+| **日志限流** | 按秒的消息/字节预算，支持丢弃或采样策略 |
+| **文件输出** | 按大小轮转、gzip 压缩、按时间/数量清理 |
+| **审计与完整性** | 安全事件审计，逐行 HMAC 签名与校验 |
+| **生命周期钩子** | 日志前后、过滤、轮转、关闭、错误钩子 |
 | **零依赖** | 仅使用 Go 标准库 |
-| **简单易用** | 30 秒快速上手，直观的 API |
-| **云原生** | JSON 格式兼容 ELK/Splunk/CloudWatch |
 
 ---
 
@@ -36,11 +36,13 @@ go get github.com/cybergodev/dd
 
 **要求:** Go 1.25+
 
+API 文档：[pkg.go.dev/github.com/cybergodev/dd](https://pkg.go.dev/github.com/cybergodev/dd)
+
 ---
 
 ## 快速开始
 
-### 30 秒上手
+### 包级函数
 
 ```go
 package main
@@ -48,12 +50,12 @@ package main
 import "github.com/cybergodev/dd"
 
 func main() {
-    // 零配置 - 直接使用包级函数
+    // 零配置 - 直接使用包级函数（默认级别 Info）
     dd.Debug("调试信息")  // 默认不可见（默认级别为 Info）
     dd.Info("应用启动")
     dd.Warn("缓存未命中")
     dd.Error("连接失败")
-    // dd.Fatal("严重错误")  // 调用 os.Exit(1)
+    // dd.Fatal("严重错误")  // 通过 os.Exit(1) 终止进程
 
     // 带字段的结构化日志
     dd.InfoWith("请求处理完成",
@@ -76,7 +78,6 @@ import (
 )
 
 func main() {
-    // 配置文件输出与轮转
     cfg := dd.DefaultConfig()
     cfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/app.log")}
 
@@ -101,16 +102,16 @@ func main() {
 ### 预设配置
 
 ```go
-// 生产环境（默认）- Info 级别，文本格式
+// 默认 - Info 级别，文本格式，带调用者信息
 logger, err := dd.New(dd.DefaultConfig())
 
 // 开发环境 - Debug 级别，带调用者信息
 logger, err := dd.New(dd.DevelopmentConfig())
 
-// 云原生 - JSON 格式，Debug 级别
+// JSON - JSON 格式，Debug 级别
 logger, err := dd.New(dd.JSONConfig())
 
-// 生产环境预设 - Info 级别，JSON 格式，RFC3339 时间戳
+// 生产环境 - Info 级别，JSON 格式，RFC3339 时间戳，带调用者信息
 logger, err := dd.New(dd.ProductionConfig())
 ```
 
@@ -128,11 +129,11 @@ cfg.Format = dd.FormatJSON
 cfg.DynamicCaller = true  // 显示调用者 文件:行号
 
 // 文件输出与轮转
-fileTarget := dd.FileOutput("logs/app.log")
-fileTarget.MaxSizeMB = 100              // 100MB 时轮转
-fileTarget.MaxBackups = 10              // 保留 10 个备份
-fileTarget.MaxAge = 30 * 24 * time.Hour // 30 天后删除
-fileTarget.Compress = true              // Gzip 压缩旧文件
+fileTarget := dd.FileOutput("logs/app.log") // 默认：100MB / 10 个备份 / 30 天 / 不压缩
+fileTarget.MaxSizeMB = 100                  // 100MB 时轮转
+fileTarget.MaxBackups = 10                  // 保留 10 个备份
+fileTarget.MaxAge = 30 * 24 * time.Hour     // 30 天后删除
+fileTarget.Compress = true                  // Gzip 压缩旧文件
 cfg.Targets = []dd.OutputTarget{fileTarget}
 
 logger, err := dd.New(cfg)
@@ -148,13 +149,14 @@ defer logger.Close()
 base := dd.DefaultConfig()
 base.Format = dd.FormatJSON
 
-appCfg := base.Clone() // 深拷贝 - 可安全独立修改
+appCfg := base.Clone() // JSON/Sampling/Security/Hooks/Audit 均为深拷贝
 appCfg.Targets = []dd.OutputTarget{dd.FileOutput("app.log")}
 ```
 
 ### 输出目标
 
-`Targets` 字段控制日志输出目标，使用辅助构造函数：
+`Targets` 字段控制日志输出目标，使用辅助构造函数
+（`Targets` 为空时输出到 stdout）：
 
 ```go
 cfg := dd.DefaultConfig()
@@ -168,7 +170,8 @@ logger, err := dd.New(cfg)
 
 ### 配置包级函数
 
-包级函数 (`dd.Debug()`, `dd.Info()` 等) 使用默认 logger。使用 `InitDefault()` 自定义其行为：
+包级函数 (`dd.Debug()`, `dd.Info()` 等) 使用默认 logger。使用 `InitDefault()`
+自定义其行为（可重复调用以重新配置；旧默认 logger 会在短暂排空延迟后关闭）：
 
 ```go
 package main
@@ -220,8 +223,25 @@ if err != nil {
 }
 ```
 
-> **注意:** `DefaultConfig()` 和 `DevelopmentConfig()` 中 `cfg.JSON` 为 `nil`，
-> 自定义前需先初始化：`cfg.JSON = dd.DefaultJSONOptions()`。
+> **注意:** `DefaultConfig()` 和 `DevelopmentConfig()` 中 `cfg.JSON` 为 `nil`
+> （JSON 和 Production 预设已初始化）。要从这两个预设自定义 JSON 输出，
+> 需先初始化：`cfg.JSON = dd.DefaultJSONOptions()`。
+
+### JSON Lines（JSONL）保证
+
+`FormatJSON` 输出即为 JSON Lines：每条日志恰好是 **一个紧凑 JSON 对象 + `\n`**，
+以单次 `Write` 发给每个 writer。消息中的换行、控制字符、非法 UTF-8 均被转义，
+每行都可独立解析。`BufferedWriter` 按行边界冲刷以换行符结尾的条目，
+条目永远不会被轮转切开。两个注意事项：
+
+- `cfg.JSON.PrettyPrint = true` 会使每条日志跨多行——**不再是合法 JSONL**；
+  供聚合器/解析器逐行消费的文件目标请保持关闭。
+- 预设时间戳为秒级精度（`RFC3339`）。需要亚秒级排序时设置
+  `cfg.TimeFormat = time.RFC3339Nano`。
+
+本库仅覆盖写入端：JSONL 文件的读回（以及经 `IntegritySigner.Verify` 的逐行校验）
+由调用方实现——`bufio.Scanner`（超过 64KB 的大行需调大其缓冲）或
+`json.Decoder` 均可。
 
 ---
 
@@ -229,8 +249,8 @@ if err != nil {
 
 ### 敏感数据过滤
 
-敏感数据过滤在所有预设（`DefaultConfig()`、`DevelopmentConfig()`、`JSONConfig()`）
-中**默认启用**，使用基础模式：
+敏感数据过滤在所有预设（`DefaultConfig()`、`DevelopmentConfig()`、
+`JSONConfig()`、`ProductionConfig()`）中**默认启用**，使用基础模式集：
 
 ```go
 logger, err := dd.New(dd.DefaultConfig()) // 基础过滤已生效
@@ -242,28 +262,29 @@ if err != nil {
 logger.Info("password=secret123")           // -> password=[REDACTED]
 logger.Info("api_key=sk-abc123")            // -> api_key=[REDACTED]
 logger.Info("credit_card=4532015112830366") // -> credit_card=[REDACTED]
-// 邮箱地址需要完整过滤：
+// 邮箱地址需要完整过滤器：
 //   cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStandard)
 ```
 
 要调整覆盖范围，可将 `cfg.Security` 替换为以下预设之一：
 
-| 安全级别 | 过滤类型 | 覆盖范围 |
-|---------|---------|---------|
-| `DefaultSecurityConfig()` | 基础 | 密码、API Key、信用卡号、手机号、数据库连接串 |
-| `SecurityConfigForLevel(SecurityLevelStandard)` | 完整 | 所有内置模式：JWT、AWS Key、IP 地址、SSN、邮箱等 |
-| `HealthcareConfig()` | HIPAA | 完整 + PHI 模式（诊断代码、病历号） |
-| `FinancialConfig()` | PCI-DSS | 完整 + 金融数据（SWIFT、IBAN、CVV、路由号） |
-| `GovernmentConfig()` | 政府 | 完整 + 敏感标识（护照、驾照、案件号） |
+| 预设 | 过滤器 | 覆盖范围 |
+|------|--------|---------|
+| `DefaultSecurityConfig()` | 基础 | 38 个模式：密码、API Key 与令牌（含 AWS 访问密钥）、银行卡号、SSN、手机号、数据库/消息队列连接串、PEM 私钥、JNDI 注入 |
+| `SecurityConfigForLevel(SecurityLevelStandard)` | 完整 | 全部 69 个内置模式：额外增加邮箱、IP 地址（v4/v6）、JWT、混淆 JNDI 变体、国际标识符等 |
+| `HealthcareConfig()` | 完整 + PHI | 完整 + 扩展医疗模式（诊断代码、病历号/患者 ID、HICN） |
+| `FinancialConfig()` | 完整 + PCI | 完整 + 扩展金融模式（SWIFT/BIC、IBAN、CVV、银行账号、ABA 路由号） |
+| `GovernmentConfig()` | 完整 + 身份 | 完整 + 扩展身份模式（护照、驾照、美国税号/EIN、英国 NINO、加拿大 SIN、案件号） |
 
-也可使用 `SecurityConfigForLevel()` 按级别选择：
+也可使用 `SecurityConfigForLevel()` 按级别选择
+（级别仅选择敏感数据过滤器；限流、审计、完整性签名需单独配置）：
 
 ```go
 cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelDevelopment) // 不过滤
 cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelBasic)       // 基础
 cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStandard)    // 标准（完整过滤器）
-cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStrict)      // 严格
-cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelParanoid)    // 最高
+cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStrict)      // 严格：完整 + 机密/内部标识模式
+cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelParanoid)    // 最高：严格 + ID、金额、UUID
 ```
 
 ### 自定义过滤规则
@@ -276,8 +297,9 @@ filter.AddPatterns(
     `(?i)session_id[:\s=]+[^\s]+`,
 )
 
-// ...或在内置过滤器上扩展
-// filter := dd.NewSensitiveDataFilter()
+// ...或在内置过滤器上扩展：
+// filter := dd.NewSensitiveDataFilter()                 // 完整过滤器（全部 69 个模式）
+// filter := dd.DefaultSecurityConfig().SensitiveFilter  // 基础过滤器（38 个模式）
 // filter.AddPatterns(`(?i)internal_token[:\s=]+[^\s]+`)
 
 // NewCustomSensitiveDataFilter 会预先校验模式并返回错误
@@ -308,7 +330,7 @@ filter.IsEnabled()
 filter.GetFilterStats()                    // dd.FilterStats: TotalFiltered、TotalRedactions、TotalTimeouts、PatternCount 等
 ```
 
-### 禁用安全过滤（最高性能）
+### 关闭过滤（最高性能）
 
 ```go
 cfg := dd.DefaultConfig()
@@ -335,7 +357,7 @@ logger, err := dd.New(cfg)
 |------|-------------|
 | `RateLimitStrategyDrop` | 丢弃超限消息（默认） |
 | `RateLimitStrategySample` | 每 `SamplingRate` 条保留 1 条 |
-| `RateLimitStrategyThrottle` | 当前行为与 Drop 相同 |
+| `RateLimitStrategyThrottle` | 当前行为与 Drop 相同（logger 不会阻塞） |
 
 > Fatal 级别消息始终绕过速率限制，保证 Fatal 日志不会被静默丢弃。
 > 配置了 `Config.Audit` 时，超限事件会触发 `RATE_LIMIT_EXCEEDED` 审计事件。
@@ -364,7 +386,7 @@ logger.InfoWith("所有字段类型",
 ### 字段链式
 
 ```go
-// 创建带持久字段的 logger
+// 创建带持久字段的日志条目
 userLogger := logger.WithFields(
     dd.String("service", "user-api"),
     dd.String("version", "1.0.0"),
@@ -399,6 +421,7 @@ logger, err := dd.New(cfg)
 // 或使用 MultiWriter 实现高级场景
 fileWriter, err := dd.NewFileWriter("logs/app.log", dd.DefaultFileWriterConfig())
 if err != nil { /* 处理错误 */ }
+defer func() { _ = fileWriter.Close() }() // 尽力清理
 
 multiWriter := dd.NewMultiWriter(os.Stdout, fileWriter)
 
@@ -415,7 +438,7 @@ if err != nil { /* 处理错误 */ }
 
 bufferedWriter, err := dd.NewBufferedWriter(fileWriter, dd.DefaultBufferedWriterConfig())
 if err != nil { /* 处理错误 */ }
-defer bufferedWriter.Close()  // 重要: 关闭时刷新缓冲
+defer func() { _ = bufferedWriter.Close() }() // 重要: 会冲刷剩余数据并关闭底层 writer
 
 cfg := dd.DefaultConfig()
 cfg.Targets = []dd.OutputTarget{dd.CustomOutput(bufferedWriter)}
@@ -430,9 +453,10 @@ if err != nil { /* 处理错误 */ }
 
 fileWriter, err := dd.NewFileWriter("logs/dynamic.log", dd.DefaultFileWriterConfig())
 if err != nil { /* 处理错误 */ }
+defer func() { _ = fileWriter.Close() }() // 尽力清理；writer 生命周期独立于 AddWriter/RemoveWriter
 
-logger.AddWriter(fileWriter)        // 运行时添加
-logger.RemoveWriter(fileWriter)     // 运行时移除
+if err := logger.AddWriter(fileWriter); err != nil { /* 处理错误 */ }
+if err := logger.RemoveWriter(fileWriter); err != nil { /* 处理错误 */ }
 
 fmt.Printf("Writer 数量: %d\n", logger.WriterCount())
 ```
@@ -503,7 +527,7 @@ logger, err := dd.New(cfg)
 
 | 钩子事件 | 触发时机 |
 |---------|---------|
-| `HookBeforeLog` | 日志条目写入前（返回 error 可**中止**该条目） |
+| `HookBeforeLog` | 日志条目写入前（返回 error 可**中止**该条目；Fatal 除外——始终写入以保证进程终止） |
 | `HookAfterLog` | 日志条目成功写入后 |
 | `HookOnFilter` | 敏感数据被脱敏时（只携带字段键，绝不携带值） |
 | `HookOnRotate` | 日志文件轮转时 |
@@ -537,10 +561,10 @@ cfg.Hooks = hooks
 logger, err := dd.New(cfg)
 
 // 运行时注册更多钩子
-logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) error {
+if err := logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) error {
     fmt.Println("日志已轮转")
     return nil
-})
+}); err != nil { /* 处理错误 */ }
 ```
 
 > 默认情况下，钩子执行在首个钩子返回错误时停止。设置
@@ -552,7 +576,8 @@ logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) 
 
 ### 审计事件
 
-将审计配置挂到 logger 上，脱敏、速率限制、安全违规事件都会被记录为审计事件：
+将审计配置挂到 logger 上，敏感数据脱敏与限流事件会自动记录为
+签名或普通审计事件：
 
 ```go
 cfg := dd.DefaultConfig()
@@ -565,7 +590,8 @@ if err != nil { /* 处理错误 */ }
 defer logger.Close()
 ```
 
-或创建独立的审计日志器，直接上报安全事件：
+或创建独立的审计日志器记录自身的安全检测——
+脱敏、限流、ReDoS、安全违规、路径遍历、完整性违规均已作为事件类型内置：
 
 ```go
 auditLogger, err := dd.NewAuditLogger(dd.DefaultAuditConfig())
@@ -611,6 +637,8 @@ if err == nil && result.Valid {
 ```
 
 > 通过 `AuditConfig.IntegritySigner = signer` 将签名器接入审计输出。
+> 每行审计独立签名（无链式关联）：校验可检测单行内容被篡改，
+> 但无法检测整行被删除或重排——需按文件顺序逐行校验并检查序列号连续性。
 > 签名器维护单调递增的序列号——可用 `GetSequence()`、`ResetSequence()`、
 > `Stats()` 进行监控。
 
@@ -670,6 +698,7 @@ sampling.Thereafter = 10               // 之后每 10 条记录 1 条（按秒�
 cfg.Sampling = &sampling
 logger, err := dd.New(cfg)
 // 每秒低于 100 条的流量不会触发采样，仅突发流量被削减
+// 设 Tick=0 可改用进程生命周期计数器而非按秒预算
 ```
 
 ### 字段验证
@@ -681,7 +710,8 @@ logger, err := dd.New(cfg)
 logger.SetFieldValidation(dd.StrictSnakeCaseConfig())
 
 // 还有: StrictCamelCaseConfig(), DefaultFieldValidationConfig()
-// 命名规范: NamingConventionSnakeCase, CamelCase, PascalCase, KebabCase
+// 命名规范: NamingConventionSnakeCase, NamingConventionCamelCase,
+//          NamingConventionPascalCase, NamingConventionKebabCase
 
 // 自定义验证
 fv := &dd.FieldValidationConfig{
@@ -713,7 +743,7 @@ resolver := func(ctx context.Context) dd.LogLevel {
 // 构造期配置（Config.LevelResolver）
 cfg := dd.DefaultConfig()
 cfg.LevelResolver = resolver
-logger, _ := dd.New(cfg)
+logger, err := dd.New(cfg)
 
 // 或运行时设置
 logger.SetLevelResolver(resolver)
@@ -721,17 +751,19 @@ logger.SetLevelResolver(resolver)
 
 ### 自定义 Fatal 处理器
 
-`Fatal`/`Fatalf` 通过 `os.Exit(1)` 终止进程——defer 函数不会执行。
-使用 `FatalHandler` 在退出前刷新和清理：
+`Fatal`/`Fatalf` 写入条目、刷新并关闭 logger，然后通过 `os.Exit(1)`
+终止进程——defer 函数不会执行。设置 `FatalHandler` 可接管终止步骤；
+它在 logger 已刷新并关闭**之后**运行，且**必须自行终止进程**
+（若返回而不退出，程序将继续正常执行，defer 函数会运行）：
 
 ```go
 cfg := dd.DefaultConfig()
-var logger *dd.Logger
 cfg.FatalHandler = func() {
-    logger.Close()   // 刷新缓冲 writer
+    // 此处 logger 已刷新并关闭。
+    // 释放自有资源后退出：
     os.Exit(1)
 }
-logger, err = dd.New(cfg)
+logger, err := dd.New(cfg)
 ```
 
 ### 写入错误处理
@@ -749,7 +781,8 @@ logger.SetWriteErrorHandler(func(w io.Writer, err error) {
 使用 `Shutdown` 进行带超时的安全关闭：
 
 ```go
-logger, _ := dd.New(dd.DefaultConfig())
+logger, err := dd.New(dd.DefaultConfig())
+if err != nil { /* 处理错误 */ }
 defer func() {
     ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
     defer cancel()
@@ -793,27 +826,6 @@ logger.JSON(myStruct)
 
 ---
 
-## 性能
-
-| 操作 | 吞吐量 | 内存/操作 | 分配次数 |
-|------|--------|-----------|----------|
-| 简单日志 | ~300 万/秒 | 0 B | 0 |
-| 结构化日志（3 字段） | ~150 万/秒 | 104 B | 2 |
-| JSON 格式 | ~140 万/秒 | 64 B | 1 |
-| 级别检查 | ~3.1 亿/秒 | 0 B | 0 |
-| 并发（GOMAXPROCS=22） | ~700 万/秒 | 0 B | 0 |
-
-> 基准使用默认配置（启用安全过滤）写入 `io.Discard`；在 Intel Core Ultra 9
-> （22 核）上测得。`内存/操作` 与 `分配次数` 为确定性数值；吞吐量随硬件变化。
-> 可用 `go test -bench=. -benchmem` 复现。
-
-**优化建议:**
-- 在执行昂贵操作前使用 `IsLevelEnabled()` 检查：`if logger.IsDebugEnabled() { ... }`
-- 在高吞吐场景下启用缓冲写入
-- 在可信环境中禁用安全过滤
-
----
-
 ## API 参考
 
 ### 日志级别
@@ -824,7 +836,7 @@ logger.JSON(myStruct)
 | `dd.LevelInfo` | 1 | 一般操作信息（默认） |
 | `dd.LevelWarn` | 2 | 警告条件 |
 | `dd.LevelError` | 3 | 错误条件 |
-| `dd.LevelFatal` | 4 | 严重错误（调用 os.Exit(1)） |
+| `dd.LevelFatal` | 4 | 严重错误（终止进程） |
 
 ### 包级函数
 
@@ -834,7 +846,7 @@ dd.Debug(args ...any)
 dd.Info(args ...any)
 dd.Warn(args ...any)
 dd.Error(args ...any)
-dd.Fatal(args ...any)  // 调用 os.Exit(1)
+dd.Fatal(args ...any)  // 终止进程
 
 // 格式化日志
 dd.Debugf(format string, args ...any)
@@ -849,7 +861,7 @@ dd.ErrorWith(msg string, fields ...dd.Field)
 // ... DebugWith, WarnWith, FatalWith
 
 // 全局 logger 管理
-dd.InitDefault(cfg ...Config) error  // 使用配置初始化默认 logger
+dd.InitDefault(cfg ...Config) error  // 初始化（或重新配置）默认 logger
 dd.SetDefault(logger *Logger)
 dd.Default() *Logger                 // 获取默认 logger
 dd.DefaultWithErr() (*Logger, error) // 获取默认 logger 及初始化错误
@@ -995,17 +1007,16 @@ dd.Any(key string, value any)        // 任意类型
 // 预设配置
 dd.DefaultSecurityConfig() // 基础（所有预设的默认值）
 dd.SecurityConfigForLevel(dd.SecurityLevelStandard) // 完整
-//   （DefaultSecureConfig() 已弃用：返回同样的完整过滤器）
-dd.HealthcareConfig()      // HIPAA
-dd.FinancialConfig()       // PCI-DSS
-dd.GovernmentConfig()      // 政府
+dd.HealthcareConfig()      // 完整 + PHI
+dd.FinancialConfig()       // 完整 + 金融
+dd.GovernmentConfig()      // 完整 + 身份
 
 // 按级别选择
 dd.SecurityConfigForLevel(level SecurityLevel) *SecurityConfig
 // 级别: SecurityLevelDevelopment, Basic, Standard, Strict, Paranoid
 
 // 敏感数据过滤器
-filter := dd.NewSensitiveDataFilter()          // 基础模式
+filter := dd.NewSensitiveDataFilter()          // 完整模式：全部 69 个内置模式
 filter := dd.NewEmptySensitiveDataFilter()     // 无模式
 filter, err := dd.NewCustomSensitiveDataFilter(patterns ...string)
 
@@ -1154,7 +1165,7 @@ type Service struct {
 | [07_convenience](examples/07_convenience/main.go) | Print 族、默认 logger、错误处理 |
 | [08_production](examples/08_production/main.go) | 生产环境模式 |
 | [09_advanced](examples/09_advanced/main.go) | 采样、验证、Fatal 处理器 |
-| [10_audit_integrity](examples/10_audit_integrity/main.go) | 审计、完整性、签名审计链 |
+| [10_audit_integrity](examples/10_audit_integrity/main.go) | 审计、完整性、逐行 HMAC 签名 |
 | [11_testing](examples/11_testing/main.go) | 使用 LoggerRecorder 测试 |
 
 直接运行任意示例（无需构建标签）：
