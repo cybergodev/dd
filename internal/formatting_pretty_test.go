@@ -7,11 +7,11 @@ import (
 
 // TestFormatJSONPrettyDirect pins the pretty-print fast path's byte layout.
 // The direct writer is deterministic (timestamp, level, caller, message,
-// fields — in that order), unlike the map-based path whose key order follows
-// map iteration, so an exact-string comparison is possible and worthwhile:
-// the layout must stay shape-compatible with encoding/json's indented output
-// (newline + indent nesting, ": " after keys, closing braces on their own
-// lines).
+// fields — in that order), unlike the map-based path whose keys come out
+// alphabetically sorted (encoding/json sorts map keys), so an exact-string
+// comparison is possible and worthwhile: the layout must stay
+// shape-compatible with encoding/json's indented output (newline + indent
+// nesting, ": " after keys, closing braces on their own lines).
 func TestFormatJSONPrettyDirect(t *testing.T) {
 	formatter := NewMessageFormatter(&FormatterConfig{
 		Format:       LogFormatJSON,
@@ -25,9 +25,9 @@ func TestFormatJSONPrettyDirect(t *testing.T) {
 		},
 	})
 	buf := formatter.FormatWithMessageBytes(LevelInfo, "file.go:42", "hello", []Field{
-		{Key: "k1", Value: "v1"},
-		{Key: "k2", Value: 42},
-		{Key: "k3", Value: true},
+		NewStringField("k1", "v1"),
+		NewIntField("k2", 42),
+		NewBoolField("k3", true),
 	})
 	got := buf.String()
 	PutLineBuffer(buf)
@@ -61,7 +61,7 @@ func TestFormatJSONPrettyFallback(t *testing.T) {
 		},
 	})
 	buf := formatter.FormatWithMessageBytes(LevelInfo, "", "hi", []Field{
-		{Key: "nested", Value: map[string]any{"a": 1}},
+		NewAnyField("nested", map[string]any{"a": 1}),
 	})
 	got := buf.String()
 	PutLineBuffer(buf)
@@ -82,7 +82,7 @@ func TestFormatJSONPrettyCompactUnchanged(t *testing.T) {
 		JSON:   &JSONOptions{PrettyPrint: false},
 	})
 	buf := formatter.FormatWithMessageBytes(LevelInfo, "", "hi", []Field{
-		{Key: "k", Value: "v"},
+		NewStringField("k", "v"),
 	})
 	got := buf.String()
 	PutLineBuffer(buf)

@@ -20,7 +20,7 @@ func BenchmarkLoggerCreation(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		logger, _ := New(cfg)
-		logger.Close()
+		_ = logger.Close() // best-effort cleanup
 	}
 }
 
@@ -28,7 +28,7 @@ func BenchmarkSimpleLogging(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -41,7 +41,7 @@ func BenchmarkFormattedLogging(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -54,7 +54,7 @@ func BenchmarkStructuredLogging(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -71,7 +71,7 @@ func BenchmarkConcurrentLogging(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -89,7 +89,7 @@ func BenchmarkEntryLogging(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 	entry := logger.WithFields(String("service", "api"), Int("port", 8080))
 
 	b.Run("Info", func(b *testing.B) {
@@ -127,7 +127,7 @@ func BenchmarkTextFormat(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -144,7 +144,7 @@ func BenchmarkJSONFormat(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -162,7 +162,7 @@ func BenchmarkJSONCompact(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -182,7 +182,7 @@ func BenchmarkJSONPretty(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -215,7 +215,7 @@ func BenchmarkFieldTypes(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("String", func(b *testing.B) {
 		b.ReportAllocs()
@@ -264,7 +264,7 @@ func BenchmarkMultipleFields(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("1Field", func(b *testing.B) {
 		b.ReportAllocs()
@@ -324,10 +324,10 @@ func BenchmarkLogLevels(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("Debug", func(b *testing.B) {
-		logger.SetLevel(LevelDebug)
+		_ = logger.SetLevel(LevelDebug) // no meaningful recovery for a test call
 		b.ResetTimer()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
@@ -336,7 +336,7 @@ func BenchmarkLogLevels(b *testing.B) {
 	})
 
 	b.Run("Info", func(b *testing.B) {
-		logger.SetLevel(LevelInfo)
+		_ = logger.SetLevel(LevelInfo) // no meaningful recovery for a test call
 		b.ResetTimer()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
@@ -345,7 +345,7 @@ func BenchmarkLogLevels(b *testing.B) {
 	})
 
 	b.Run("Warn", func(b *testing.B) {
-		logger.SetLevel(LevelWarn)
+		_ = logger.SetLevel(LevelWarn) // no meaningful recovery for a test call
 		b.ResetTimer()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
@@ -354,7 +354,7 @@ func BenchmarkLogLevels(b *testing.B) {
 	})
 
 	b.Run("Error", func(b *testing.B) {
-		logger.SetLevel(LevelError)
+		_ = logger.SetLevel(LevelError) // no meaningful recovery for a test call
 		b.ResetTimer()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
@@ -368,7 +368,7 @@ func BenchmarkLevelCheck(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	cfg.Level = LevelWarn
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -385,7 +385,7 @@ func BenchmarkWriterCount(b *testing.B) {
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -400,7 +400,7 @@ func BenchmarkWriterCount(b *testing.B) {
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -429,7 +429,7 @@ func BenchmarkWriterCount(b *testing.B) {
 		}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -445,7 +445,7 @@ func BenchmarkMultipleWriters(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(&buf1), CustomOutput(&buf2), CustomOutput(&buf3)}
 
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -467,7 +467,7 @@ func BenchmarkFilterComparison(b *testing.B) {
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -482,7 +482,7 @@ func BenchmarkFilterComparison(b *testing.B) {
 		cfg.Security = &SecurityConfig{SensitiveFilter: newBasicSensitiveDataFilter()}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -497,7 +497,7 @@ func BenchmarkFilterComparison(b *testing.B) {
 		cfg.Security = &SecurityConfig{SensitiveFilter: NewSensitiveDataFilter()}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -539,7 +539,7 @@ func BenchmarkMessageSizes(b *testing.B) {
 	cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("Small_10B", func(b *testing.B) {
 		msg := "small msg"
@@ -606,14 +606,14 @@ func BenchmarkConfigValidation(b *testing.B) {
 func BenchmarkBufferedWriter(b *testing.B) {
 	var buf bytes.Buffer
 	bw, _ := NewBufferedWriter(&buf, BufferedWriterConfig{BufferSize: 4096})
-	defer bw.Close()
+	defer func() { _ = bw.Close() }() // best-effort cleanup
 
 	data := []byte("test message\n")
 
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		bw.Write(data)
+		_, _ = bw.Write(data) // no meaningful recovery for a test call
 	}
 }
 
@@ -626,7 +626,7 @@ func BenchmarkMultiWriter(b *testing.B) {
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		mw.Write(data)
+		_, _ = mw.Write(data) // no meaningful recovery for a test call
 	}
 }
 
@@ -637,7 +637,7 @@ func BenchmarkBufferedVsUnbuffered(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -649,13 +649,13 @@ func BenchmarkBufferedVsUnbuffered(b *testing.B) {
 	b.Run("Buffered", func(b *testing.B) {
 		var buf bytes.Buffer
 		bw, _ := NewBufferedWriter(&buf, BufferedWriterConfig{BufferSize: 4096})
-		defer bw.Close()
+		defer func() { _ = bw.Close() }() // best-effort cleanup
 
 		cfg := DefaultConfig()
 		cfg.Targets = []OutputTarget{CustomOutput(bw)}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -675,7 +675,7 @@ func BenchmarkConcurrencyLevels(b *testing.B) {
 	cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("Sequential", func(b *testing.B) {
 		b.ReportAllocs()
@@ -698,7 +698,7 @@ func BenchmarkConcurrentStructuredLogging(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -720,7 +720,7 @@ func BenchmarkMemoryAllocation(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("Simple", func(b *testing.B) {
 		b.ReportAllocs()
@@ -742,7 +742,7 @@ func BenchmarkMemoryAllocation(b *testing.B) {
 	jsonCfg := JSONConfig()
 	jsonCfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	jsonLogger, _ := New(jsonCfg)
-	defer jsonLogger.Close()
+	defer func() { _ = jsonLogger.Close() }() // best-effort cleanup
 
 	b.Run("JSON", func(b *testing.B) {
 		b.ReportAllocs()
@@ -766,7 +766,7 @@ func BenchmarkJSONOptions(b *testing.B) {
 		cfg.JSON.PrettyPrint = false
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -784,7 +784,7 @@ func BenchmarkJSONOptions(b *testing.B) {
 		cfg.JSON.PrettyPrint = true
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -806,7 +806,7 @@ func BenchmarkJSONOptions(b *testing.B) {
 		}
 
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -830,7 +830,7 @@ func BenchmarkMultiWriterThroughput(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -844,7 +844,7 @@ func BenchmarkMultiWriterThroughput(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard), CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -858,7 +858,7 @@ func BenchmarkMultiWriterThroughput(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard), CustomOutput(io.Discard), CustomOutput(io.Discard), CustomOutput(io.Discard), CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -874,7 +874,7 @@ func BenchmarkJSONMapAllocation(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("NoFields", func(b *testing.B) {
 		b.ResetTimer()
@@ -919,7 +919,7 @@ func BenchmarkReflectionTypeCheck(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("StringType", func(b *testing.B) {
 		b.ResetTimer()
@@ -982,7 +982,7 @@ func BenchmarkTimeFormatting(b *testing.B) {
 	cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 	cfg.IncludeTime = true
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("CachedTime", func(b *testing.B) {
 		b.ResetTimer()
@@ -1011,7 +1011,7 @@ func BenchmarkEndToEndText(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1026,7 +1026,7 @@ func BenchmarkEndToEndText(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1045,7 +1045,7 @@ func BenchmarkEndToEndText(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1064,7 +1064,7 @@ func BenchmarkEndToEndJSON(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1078,7 +1078,7 @@ func BenchmarkEndToEndJSON(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1096,7 +1096,7 @@ func BenchmarkEndToEndJSON(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1115,7 +1115,7 @@ func BenchmarkBuilderPool(b *testing.B) {
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	b.Run("ShortMessage", func(b *testing.B) {
 		b.ResetTimer()
@@ -1149,7 +1149,7 @@ func BenchmarkWriterModification(b *testing.B) {
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 	logger, _ := New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	var wg sync.WaitGroup
 
@@ -1162,7 +1162,7 @@ func BenchmarkWriterModification(b *testing.B) {
 		// Concurrent writer modification and logging
 		go func() {
 			defer wg.Done()
-			logger.AddWriter(io.Discard)
+			_ = logger.AddWriter(io.Discard) // no meaningful recovery for a test call
 		}()
 
 		go func() {
@@ -1173,7 +1173,7 @@ func BenchmarkWriterModification(b *testing.B) {
 		wg.Wait()
 
 		// Clean up
-		logger.RemoveWriter(io.Discard)
+		_ = logger.RemoveWriter(io.Discard) // no meaningful recovery for a test call
 	}
 }
 
@@ -1184,7 +1184,7 @@ func BenchmarkFieldNameCaching(b *testing.B) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1205,7 +1205,7 @@ func BenchmarkFieldNameCaching(b *testing.B) {
 			Fields:    "data",
 		}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		b.ResetTimer()
 		b.ReportAllocs()
@@ -1226,7 +1226,7 @@ func TestAllocsPerLog(t *testing.T) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		allocs := testing.AllocsPerRun(1000, func() {
 			logger.Info("test message")
@@ -1245,7 +1245,7 @@ func TestAllocsPerLog(t *testing.T) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		allocs := testing.AllocsPerRun(1000, func() {
 			logger.Info("test message")
@@ -1264,7 +1264,7 @@ func TestAllocsPerLog(t *testing.T) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		allocs := testing.AllocsPerRun(1000, func() {
 			logger.InfoWith("test message",
@@ -1286,7 +1286,7 @@ func TestAllocsPerLog(t *testing.T) {
 		cfg.Targets = []OutputTarget{CustomOutput(io.Discard), CustomOutput(io.Discard), CustomOutput(io.Discard)}
 		cfg.Security = &SecurityConfig{SensitiveFilter: nil}
 		logger, _ := New(cfg)
-		defer logger.Close()
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
 		allocs := testing.AllocsPerRun(1000, func() {
 			logger.Info("test message")

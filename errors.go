@@ -7,9 +7,7 @@ import (
 )
 
 // Error codes for structured error handling.
-// These codes are used internally by LoggerError to map to public sentinel errors
-// so that errors.Is(err, dd.ErrInvalidLevel) works correctly.
-// Do not use these codes directly in application code; use the Err* sentinel errors.
+// These exist for callers that CONSTRUCT LoggerError themselves; see LoggerError for details.
 const (
 	errCodeNilConfig          = "NIL_CONFIG"
 	errCodeNilWriter          = "NIL_WRITER"
@@ -46,18 +44,17 @@ const (
 // LoggerError represents a structured error with additional context.
 // It implements error, Unwrap(), and Is() interfaces for fine-grained error matching.
 //
-// Example usage:
+// LoggerError is a caller-facing construction kit, not the library's error format:
+// errors returned by New() and the runtime methods are plain sentinel-wrapped errors,
+// so errors.As against *LoggerError will not match them — use errors.Is(err, dd.ErrXxx) for those.
 //
-//	logger, err := dd.New(config)
-//	if err != nil {
-//	    var loggerErr *dd.LoggerError
-//	    if errors.As(err, &loggerErr) {
-//	        fmt.Printf("Error code: %s\n", loggerErr.Code)
-//	        fmt.Printf("Context: %v\n", loggerErr.Context)
-//	    }
-//	    if errors.Is(err, dd.ErrInvalidLevel) {
-//	        // Handle invalid level specifically
-//	    }
+// Example usage (for errors your own wrappers produce):
+//
+//	err := &dd.LoggerError{Code: "CUSTOM_CODE", Message: "widget failed", Cause: cause}
+//	var loggerErr *dd.LoggerError
+//	if errors.As(err, &loggerErr) {
+//	    fmt.Printf("Error code: %s\n", loggerErr.Code)
+//	    fmt.Printf("Context: %v\n", loggerErr.Context)
 //	}
 type LoggerError struct {
 	Code    string         // Machine-readable error code (e.g., "INVALID_LEVEL")
@@ -113,8 +110,7 @@ var errorCodeToSentinel = map[string]error{
 	errCodeNilMultiWriter:     ErrNilMultiWriter,
 }
 
-// Is enables matching against sentinel errors using errors.Is().
-// This allows LoggerError instances to match their corresponding sentinel errors.
+// Is enables a LoggerError to match its corresponding sentinel error via errors.Is().
 func (e *LoggerError) Is(target error) bool {
 	if sentinel, ok := errorCodeToSentinel[e.Code]; ok {
 		return target == sentinel
@@ -122,8 +118,8 @@ func (e *LoggerError) Is(target error) bool {
 	return false
 }
 
-// WithContext adds context to a LoggerError.
-// Returns a new LoggerError with the context added.
+// WithContext returns a new LoggerError with the given key-value pair added to the context.
+// A nil receiver returns nil.
 func (e *LoggerError) WithContext(key string, value any) *LoggerError {
 	if e == nil {
 		return nil
@@ -141,45 +137,77 @@ func (e *LoggerError) WithContext(key string, value any) *LoggerError {
 	}
 }
 
-// WithField adds a field to the LoggerError context.
-// This is an alias for WithContext for naming consistency with Logger.
+// WithField is an alias for WithContext that adds a field to the LoggerError context.
 func (e *LoggerError) WithField(key string, value any) *LoggerError {
 	return e.WithContext(key, value)
 }
 
-// Sentinel errors for backward compatibility.
-// These can be used with errors.Is() for simple error matching.
+// Sentinel errors for backward compatibility; match with errors.Is.
 var (
-	ErrNilConfig          = errors.New("config cannot be nil")
-	ErrNilWriter          = errors.New("writer cannot be nil")
-	ErrNilFilter          = errors.New("filter cannot be nil")
-	ErrNilHook            = errors.New("hook cannot be nil")
-	ErrNilExtractor       = errors.New("context extractor cannot be nil")
-	ErrLoggerClosed       = errors.New("logger is closed")
-	ErrWriterNotFound     = errors.New("writer not found")
-	ErrInvalidLevel       = errors.New("invalid log level")
-	ErrInvalidFormat      = errors.New("invalid log format")
+	// ErrNilConfig is a legacy sentinel retained for compatibility; current APIs do not return it.
+	// It still matches LoggerError values carrying the NIL_CONFIG code via errors.Is.
+	ErrNilConfig = errors.New("config cannot be nil")
+	// ErrNilWriter is returned when a nil io.Writer is added or used to construct a writer.
+	ErrNilWriter = errors.New("writer cannot be nil")
+	// ErrNilFilter is returned by SensitiveDataFilter methods called on a nil filter.
+	ErrNilFilter = errors.New("filter cannot be nil")
+	// ErrNilLogger is returned by Logger configuration methods called on a nil logger.
+	ErrNilLogger = errors.New("logger cannot be nil")
+	// ErrNilHook is returned by AddHook when the hook is nil.
+	ErrNilHook = errors.New("hook cannot be nil")
+	// ErrNilExtractor is returned by AddContextExtractor when the extractor is nil.
+	ErrNilExtractor = errors.New("context extractor cannot be nil")
+	// ErrLoggerClosed is returned by Logger methods called after the logger has been closed.
+	ErrLoggerClosed = errors.New("logger is closed")
+	// ErrWriterNotFound is returned by RemoveWriter when the writer is not registered.
+	ErrWriterNotFound = errors.New("writer not found")
+	// ErrInvalidLevel is returned when a level is outside the valid range [LevelDebug, LevelFatal].
+	ErrInvalidLevel = errors.New("invalid log level")
+	// ErrInvalidFormat is returned when Config.Format is not FormatText or FormatJSON.
+	ErrInvalidFormat = errors.New("invalid log format")
+	// ErrMaxWritersExceeded is returned when the writer count exceeds the 100-writer cap.
 	ErrMaxWritersExceeded = errors.New("maximum writer count exceeded")
-	ErrEmptyFilePath      = errors.New("file path cannot be empty")
-	ErrPathTooLong        = errors.New("file path too long")
-	ErrPathTraversal      = errors.New("path traversal detected")
-	ErrNullByte           = errors.New("null byte in input")
-	ErrInvalidPath        = errors.New("invalid file path")
-	ErrSymlinkNotAllowed  = errors.New("symlinks not allowed")
+	// ErrEmptyFilePath is returned when a file output target has an empty path.
+	ErrEmptyFilePath = errors.New("file path cannot be empty")
+	// ErrPathTooLong is returned when a file path exceeds 4096 bytes.
+	ErrPathTooLong = errors.New("file path too long")
+	// ErrPathTraversal is returned when a file path contains directory traversal sequences.
+	ErrPathTraversal = errors.New("path traversal detected")
+	// ErrNullByte is returned when a file path contains a null byte.
+	ErrNullByte = errors.New("null byte in input")
+	// ErrInvalidPath is returned when a file path is otherwise invalid.
+	ErrInvalidPath = errors.New("invalid file path")
+	// ErrSymlinkNotAllowed is returned when a log file path points to a symlink.
+	ErrSymlinkNotAllowed = errors.New("symlinks not allowed")
+	// ErrHardlinkNotAllowed is returned when a log file path points to a hardlink.
 	ErrHardlinkNotAllowed = errors.New("hardlinks not allowed")
-	ErrOverlongEncoding   = errors.New("UTF-8 overlong encoding detected")
-	ErrMaxSizeExceeded    = errors.New("maximum size exceeded")
+	// ErrOverlongEncoding is returned when a file path contains an overlong UTF-8 encoding.
+	ErrOverlongEncoding = errors.New("UTF-8 overlong encoding detected")
+	// ErrMaxSizeExceeded is returned when MaxSizeMB exceeds the 10240 MB cap.
+	ErrMaxSizeExceeded = errors.New("maximum size exceeded")
+	// ErrMaxBackupsExceeded is returned when MaxBackups exceeds the 1000 backup cap.
 	ErrMaxBackupsExceeded = errors.New("maximum backup count exceeded")
+	// ErrBufferSizeTooLarge is returned when a writer buffer size exceeds 10MB.
 	ErrBufferSizeTooLarge = errors.New("buffer size too large")
-	ErrInvalidPattern     = errors.New("invalid regex pattern")
-	ErrEmptyPattern       = errors.New("pattern cannot be empty")
-	ErrPatternTooLong     = errors.New("pattern length exceeds maximum")
-	ErrReDoSPattern       = errors.New("pattern contains dangerous nested quantifiers that may cause ReDoS")
-	ErrPatternFailed      = errors.New("failed to add pattern")
-	ErrConfigValidation   = errors.New("configuration validation failed")
-	ErrWriterAdd          = errors.New("failed to add writer")
-	ErrMultipleConfigs    = errors.New("multiple configs provided, expected 0 or 1")
-	ErrNilMultiWriter     = errors.New("multiwriter is nil")
+	// ErrInvalidPattern is returned when a filter pattern fails to compile.
+	ErrInvalidPattern = errors.New("invalid regex pattern")
+	// ErrEmptyPattern is returned when a filter pattern is empty.
+	ErrEmptyPattern = errors.New("pattern cannot be empty")
+	// ErrPatternTooLong is returned when a filter pattern exceeds 1000 characters.
+	ErrPatternTooLong = errors.New("pattern length exceeds maximum")
+	// ErrReDoSPattern is returned when a filter pattern has dangerous nested quantifiers (ReDoS risk).
+	ErrReDoSPattern = errors.New("pattern contains dangerous nested quantifiers that may cause ReDoS")
+	// ErrPatternFailed is returned when a pattern cannot be added to a SensitiveDataFilter.
+	ErrPatternFailed = errors.New("failed to add pattern")
+	// ErrConfigValidation is returned when configuration validation fails.
+	ErrConfigValidation = errors.New("configuration validation failed")
+	// ErrWriterAdd is a legacy sentinel retained for compatibility; current APIs do not return it.
+	// It still matches LoggerError values carrying the WRITER_ADD code via errors.Is.
+	ErrWriterAdd = errors.New("failed to add writer")
+	// ErrMultipleConfigs is returned when more than one Config is passed to New or InitDefault.
+	ErrMultipleConfigs = errors.New("multiple configs provided, expected 0 or 1")
+	// ErrNilMultiWriter is returned by MultiWriter methods called on a nil *MultiWriter.
+	ErrNilMultiWriter = errors.New("multiwriter is nil")
 )
 
 // WriterError represents an error from a single writer in a MultiWriter.
@@ -209,7 +237,7 @@ func (e *WriterError) Unwrap() error {
 }
 
 // MultiWriterError collects errors from multiple writers.
-// This is returned by MultiWriter.Write() when one or more writers fail.
+// Returned by MultiWriter.Write() when one or more writers fail.
 type MultiWriterError struct {
 	Errors []WriterError // Collection of writer errors
 }
@@ -232,7 +260,7 @@ func (e *MultiWriterError) Error() string {
 }
 
 // Unwrap returns all underlying errors for use with errors.As().
-// Note: errors.Is() will check against each wrapped error.
+// errors.Is() checks against each wrapped error.
 func (e *MultiWriterError) Unwrap() []error {
 	if e == nil || len(e.Errors) == 0 {
 		return nil

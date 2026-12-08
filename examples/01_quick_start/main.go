@@ -15,8 +15,8 @@ import (
 // 4. Formatted and structured logging
 // 5. Global logger management
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Logger Quick Start ===")
 
@@ -59,7 +59,7 @@ func section2CreateLogger() {
 
 	// Simple logger with defaults
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 	logger.Info("Default logger - console output, INFO level")
 
 	// Logger with custom config
@@ -69,12 +69,12 @@ func section2CreateLogger() {
 	cfg.DynamicCaller = true
 
 	logger2, _ := dd.New(cfg)
-	defer logger2.Close()
+	defer func() { _ = logger2.Close() }() // best-effort cleanup
 	logger2.Debug("JSON format with caller info")
 
 	// Preset configurations
 	devLogger, _ := dd.New(dd.DevelopmentConfig())
-	defer devLogger.Close()
+	defer func() { _ = devLogger.Close() }() // best-effort cleanup
 	devLogger.Debug("Development preset - debug level enabled")
 
 	fmt.Println()
@@ -86,7 +86,7 @@ func section3LogLevels() {
 	fmt.Println("--------------")
 
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Level hierarchy: Debug < Info < Warn < Error < Fatal
 	// Default is INFO, so Debug won't show
@@ -94,7 +94,7 @@ func section3LogLevels() {
 	logger.Info("This will show")
 
 	// Dynamic level change
-	logger.SetLevel(dd.LevelDebug)
+	_ = logger.SetLevel(dd.LevelDebug) // no meaningful recovery for a test call
 	logger.Debug("Now visible! Level changed to DEBUG")
 
 	// Check current level and level gates before doing expensive work
@@ -115,7 +115,7 @@ func section4GlobalLogger() {
 	cfg := dd.DefaultConfig()
 	cfg.Level = dd.LevelDebug
 	customLogger, _ := dd.New(cfg)
-	defer customLogger.Close()
+	defer func() { _ = customLogger.Close() }() // best-effort cleanup
 
 	// SetDefault affects ALL package-level functions
 	dd.SetDefault(customLogger)
@@ -125,7 +125,7 @@ func section4GlobalLogger() {
 
 	// Package-level GetLevel/SetLevel work on global logger
 	fmt.Printf("Global level: %s\n", dd.GetLevel().String())
-	dd.SetLevel(dd.LevelInfo)
+	_ = dd.SetLevel(dd.LevelInfo) // no meaningful recovery for a test call
 	fmt.Printf("After SetLevel(INFO): %s\n", dd.GetLevel().String())
 
 	fmt.Println("\n💡 Tip: Call SetDefault() in init() or start of main()")

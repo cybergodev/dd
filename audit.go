@@ -8,9 +8,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cybergodev/dd/internal"
 )
 
 // AuditEventType represents the type of security audit event.
+//
+// The library itself emits only SensitiveDataRedacted and RateLimitExceeded.
+// Other event types are vocabulary for applications recording their own detections via Log* methods.
+// The logger's built-in validators return errors but do not write audit events of their own.
 type AuditEventType int
 
 const (
@@ -71,11 +77,10 @@ func (e AuditEventType) String() string {
 // AuditEvent represents a security audit event.
 type AuditEvent struct {
 	// Type is the type of audit event.
-	// Type serializes as a BARE INTEGER in JSON (only Severity has a custom
-	// string MarshalJSON). This is intentional and test-pinned
-	// (audit_test.go: "JSON output uses numeric type values"); human-readable
-	// names are available via AuditEventType.String(). Do not "fix" one side
-	// without a format migration.
+	// It serializes as a BARE INTEGER in JSON (only Severity has a custom string MarshalJSON).
+	// Intentional and test-pinned (audit_test.go: "JSON output uses numeric type values");
+	// human-readable names are available via AuditEventType.String().
+	// Do not "fix" one side without a format migration.
 	Type AuditEventType `json:"type"`
 	// Timestamp is when the event occurred.
 	Timestamp time.Time `json:"timestamp"`
@@ -126,11 +131,10 @@ func (s AuditSeverity) MarshalJSON() ([]byte, error) {
 	return json.Marshal(s.String())
 }
 
-// UnmarshalJSON implements json.Unmarshaler for AuditSeverity, accepting the
-// string form emitted by MarshalJSON ("INFO", "WARNING", "ERROR", "CRITICAL").
-// Without it, json.Unmarshal cannot decode AuditEvent back from the library's
-// own JSON output — a JSON string cannot unmarshal into the int underlying
-// type — so VerifyAuditEvent's parsed Event field was always nil.
+// UnmarshalJSON implements json.Unmarshaler for AuditSeverity,
+// accepting the string form emitted by MarshalJSON ("INFO", "WARNING", "ERROR", "CRITICAL").
+// Without it, a JSON string cannot unmarshal into the int underlying type,
+// so decoding AuditEvent back from the library's own JSON output would leave its Event field nil.
 func (s *AuditSeverity) UnmarshalJSON(data []byte) error {
 	var name string
 	if err := json.Unmarshal(data, &name); err != nil {
@@ -162,9 +166,9 @@ type AuditConfig struct {
 	// Default: 1000 events
 	BufferSize int
 	// IncludeTimestamp determines if timestamps are included.
-	// Note: this applies to TEXT output only — JSON output always includes
-	// the timestamp field (the JSON tag has no omitempty), matching the
-	// schema consumers of the default JSON format rely on.
+	// Applies to TEXT output only:
+	// JSON output always includes the timestamp field (the JSON tag has no omitempty),
+	// matching the schema consumers of the default JSON format rely on.
 	IncludeTimestamp bool
 	// JSONFormat determines if output should be JSON formatted.
 	JSONFormat bool
@@ -172,6 +176,13 @@ type AuditConfig struct {
 	MinimumSeverity AuditSeverity
 	// IntegritySigner provides optional integrity protection for audit logs.
 	// When configured, each audit event is signed to detect tampering.
+	//
+	// Scope: each line is signed INDEPENDENTLY —
+	// the HMAC covers that line's content only, with no chaining to earlier lines.
+	// Detects edits to a single line's content;
+	// it cannot detect deletion or reordering of whole lines.
+	// To catch those, verify every line in file order,
+	// and check that the embedded sequence numbers are strictly consecutive.
 	IntegritySigner *IntegritySigner
 }
 
@@ -183,12 +194,12 @@ func (c AuditConfig) Validate() error {
 	return nil
 }
 
-// defaultAuditBufferSize is the buffer size applied when an enabled
-// AuditConfig leaves BufferSize at zero (see newAuditLoggerWithConfig).
+// defaultAuditBufferSize applies when an enabled AuditConfig leaves BufferSize at zero;
+// see newAuditLoggerWithConfig.
 const defaultAuditBufferSize = 1000
 
 // DefaultAuditConfig returns an AuditConfig with sensible defaults.
-// Note: Audit logging is enabled by default for security monitoring.
+// Audit logging is enabled by default for security monitoring.
 func DefaultAuditConfig() AuditConfig {
 	return AuditConfig{
 		Enabled:          true,
@@ -218,19 +229,18 @@ type auditEncoder struct {
 }
 
 // AuditLogger logs security audit events asynchronously.
-// It uses a buffered channel for event processing to avoid blocking
-// the hot path in the logger.
+// It uses a buffered channel for event processing to avoid blocking the hot path in the logger.
 type AuditLogger struct {
 	config *AuditConfig
 	events chan AuditEvent
 	done   chan struct{}
 	wg     sync.WaitGroup
 	closed atomic.Bool
-	// sendMu closes the Log/Close race: Log re-checks closed and sends under
-	// the read lock, Close takes the write lock before signaling done, so no
-	// event can land in the channel after the drain loop has exited (where it
-	// would be counted as logged by Stats but never written — the worst
-	// failure mode for a security audit trail).
+	// sendMu closes the Log/Close race: Log re-checks closed and sends under the read lock,
+	// Close takes the write lock before signaling done,
+	// so no event can land in the channel after the drain loop has exited.
+	// An event stranded there is counted as logged by Stats but never written —
+	// the worst failure mode for a security audit trail.
 	sendMu  sync.RWMutex
 	dropped atomic.Int64 // Count of dropped events due to full buffer
 
@@ -240,7 +250,7 @@ type AuditLogger struct {
 }
 
 // NewAuditLogger creates a new AuditLogger with the given configuration.
-// Use DefaultAuditConfig() to obtain a Config with sensible defaults.
+// Use DefaultAuditConfig() to obtain an AuditConfig with sensible defaults.
 //
 // Returns an error if the configuration is invalid (e.g., negative BufferSize).
 //
@@ -258,14 +268,14 @@ func newAuditLoggerWithConfig(config AuditConfig) (*AuditLogger, error) {
 		return nil, err
 	}
 
-	// SECURITY: clamp a zero BufferSize to the documented default instead of
-	// building an UNBUFFERED channel. With an unbuffered channel the
-	// non-blocking send in Log succeeds only when the worker happens to be
-	// parked in its receive at that instant — any time it is inside
-	// writeEvent (a file write, i.e. essentially always under load) events
-	// are silently dropped. The zero value of AuditConfig{} (the natural
-	// `&AuditConfig{Enabled: true}` usage) hits exactly this, discarding most
-	// security events with no signal beyond a counter nobody polls.
+	// SECURITY:
+	// clamp a zero BufferSize to the documented default instead of building an UNBUFFERED channel.
+	// With an unbuffered channel, the non-blocking send succeeds only when the worker is parked in its receive,
+	// which is essentially never: it spends its time inside writeEvent (a file write under load),
+	// so events are silently dropped.
+	// The zero value of AuditConfig{} (the natural `&AuditConfig{Enabled:
+	// true}` usage) hits exactly this,
+	// discarding most security events with no signal beyond a counter nobody polls.
 	if config.Enabled && config.BufferSize <= 0 {
 		config.BufferSize = defaultAuditBufferSize
 	}
@@ -301,10 +311,10 @@ func (al *AuditLogger) Log(event AuditEvent) {
 		event.Timestamp = time.Now()
 	}
 
-	// Send under the read lock, re-checking closed inside: Close takes the
-	// write lock BEFORE signaling done, so once we hold the read lock and
-	// still see closed == false, the drain loop cannot exit before our send
-	// lands in the channel.
+	// Send under the read lock, re-checking closed inside:
+	// Close takes the write lock BEFORE signaling done,
+	// so once we hold the read lock and still see closed == false,
+	// the drain loop cannot exit before our send lands in the channel.
 	al.sendMu.RLock()
 	defer al.sendMu.RUnlock()
 	if al.closed.Load() {
@@ -404,12 +414,12 @@ func (al *AuditLogger) processEvents() {
 	}
 }
 
-// writeEventSafe processes one audit event with panic recovery. It runs on
-// the background event-processing goroutine, where no caller can recover
-// (SEC-003): encoding the event, the optional IntegritySigner, and the
-// configured output can all fail in ways that panic, and a panic here would
-// take down the host process. The offending event is dropped with a stderr
-// note and processing continues with the next event.
+// writeEventSafe processes one audit event with panic recovery.
+// It runs on the background event-processing goroutine, where no caller can recover (SEC-003):
+// encoding the event, the optional IntegritySigner,
+// and the configured output can all fail in ways that panic,
+// and a panic here would take down the host process.
+// The offending event is dropped with a stderr note and processing continues with the next event.
 func (al *AuditLogger) writeEventSafe(event AuditEvent) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -428,10 +438,9 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 
 	var output string
 	if al.config.JSONFormat {
-		// Use pooled encoder for better performance than json.Marshal.
-		// SECURITY: the deferred cleanup zeroes the buffer before it returns
-		// to the pool on every path (encode failure included), so encoded
-		// event data never lingers in pooled memory.
+		// Use pooled encoder for better performance than json.Marshal. SECURITY:
+		// the deferred cleanup zeroes the buffer before it returns to the pool on every path,
+		// encode failure included, so encoded event data never lingers in pooled memory.
 		pe := auditEncoderPool.Get().(*auditEncoder)
 		pe.buf.Reset()
 		defer func() {
@@ -455,19 +464,21 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 		}
 		output = string(data)
 	} else {
+		// SECURITY: TEXT output passes user-influenced strings through SanitizeControlChars —
+		// a newline in Message would otherwise forge additional audit lines; the JSON branch escapes via its encoder.
 		if al.config.IncludeTimestamp {
 			output = fmt.Sprintf("[%s] %s: %s",
 				event.Timestamp.Format(time.RFC3339),
 				event.Type,
-				event.Message)
+				internal.SanitizeControlChars(event.Message))
 		} else {
-			output = fmt.Sprintf("[%s] %s", event.Type, event.Message)
+			output = fmt.Sprintf("[%s] %s", event.Type, internal.SanitizeControlChars(event.Message))
 		}
 		if event.Pattern != "" {
-			output += fmt.Sprintf(" pattern=%s", event.Pattern)
+			output += fmt.Sprintf(" pattern=%s", internal.SanitizeControlChars(event.Pattern))
 		}
 		if event.Field != "" {
-			output += fmt.Sprintf(" field=%s", event.Field)
+			output += fmt.Sprintf(" field=%s", internal.SanitizeControlChars(event.Field))
 		}
 	}
 
@@ -483,8 +494,7 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 
 // incrementTypeCount increments the count for an event type.
 // Uses LoadOrStore to atomically handle the check-then-act pattern,
-// preventing race conditions where multiple goroutines could create
-// duplicate counters for the same event type.
+// preventing race conditions where multiple goroutines could create duplicate counters for the same event type.
 func (al *AuditLogger) incrementTypeCount(eventType AuditEventType) {
 	// Try to load existing counter first (fast path)
 	if ptr, ok := al.byType.Load(eventType); ok {
@@ -494,10 +504,9 @@ func (al *AuditLogger) incrementTypeCount(eventType AuditEventType) {
 		}
 	}
 
-	// Slow path: use LoadOrStore to atomically get or create the counter.
-	// New counter starts at 0; the first Add(1) happens when the caller
-	// wins the LoadOrStore race. If the caller loses, it increments the
-	// existing counter directly.
+	// Slow path: use LoadOrStore to atomically get or create the counter. New counter starts at 0;
+	// the first Add(1) happens when the caller wins the LoadOrStore race. If the caller loses,
+	// it increments the existing counter directly.
 	counter := &atomic.Int64{}
 	if actual, loaded := al.byType.LoadOrStore(eventType, counter); loaded {
 		if existingCounter, ok := actual.(*atomic.Int64); ok {
@@ -544,20 +553,21 @@ func (al *AuditLogger) Stats() AuditStats {
 	return stats
 }
 
-// Close stops the audit logger and flushes remaining events.
-// Releases internal statistics maps to free memory.
+// Close stops the audit logger and flushes remaining events,
+// then releases internal statistics maps to free memory.
+// It is safe to call more than once; the error return is always nil.
 func (al *AuditLogger) Close() error {
 	if al == nil {
 		return nil
 	}
 
-	// Mark closed under the write lock: any Log holding the read lock either
-	// completed its channel send before we got here, or sees closed == true
-	// and returns without sending. Either way the drain loop below is
-	// guaranteed to observe every event Stats already counted. Without this
-	// exclusion, a send that raced past an unlocked closed check could land
-	// after the drain loop saw an empty channel and exited — the event would
-	// sit in the channel forever, reported as logged but never written.
+	// Mark closed under the write lock:
+	// any Log holding the read lock either completed its channel send before we got here,
+	// or sees closed == true and returns without sending.
+	// Either way the drain loop below is guaranteed to observe every event Stats already counted.
+	// Without this exclusion,
+	// a send that raced past an unlocked closed check could land after the drain loop exited,
+	// leaving the event to sit in the channel forever, reported as logged but never written.
 	al.sendMu.Lock()
 	alreadyClosed := al.closed.Swap(true)
 	al.sendMu.Unlock()
@@ -578,7 +588,7 @@ func (al *AuditLogger) Close() error {
 }
 
 // Clone creates a copy of the AuditConfig.
-// Note: IntegritySigner is shared (not cloned) as it maintains internal state.
+// IntegritySigner is shared (not cloned) as it maintains internal state.
 func (c *AuditConfig) Clone() AuditConfig {
 	if c == nil {
 		return AuditConfig{}
@@ -629,6 +639,8 @@ func VerifyAuditEvent(entry string, signer *IntegritySigner) *AuditVerificationR
 	if !integrity.Valid {
 		result.Valid = false
 		result.RawEvent = integrity.Message
+		// A concrete error distinguishes "tampered" from "no signature" for callers that switch on Error instead of Valid.
+		result.Error = fmt.Errorf("signature mismatch: entry may have been tampered with")
 		return result
 	}
 

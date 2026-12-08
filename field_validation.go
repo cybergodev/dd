@@ -1,4 +1,3 @@
-// Field validation for structured logging keys.
 package dd
 
 import (
@@ -14,20 +13,15 @@ import (
 type FieldValidationMode int
 
 const (
-	// FieldValidationNone disables field key validation (default).
-	// All field keys are accepted without any checks.
+	// FieldValidationNone disables field key validation; all keys are accepted (default).
 	FieldValidationNone FieldValidationMode = iota
 
-	// FieldValidationWarn logs a warning for field keys that don't match
-	// the configured naming convention, but still accepts them.
+	// FieldValidationWarn logs a warning for non-conforming keys but still accepts them.
 	FieldValidationWarn
 
-	// FieldValidationStrict treats field keys that don't match the configured
-	// naming convention as errors.
-	// Note: logging methods do not return errors, so BOTH Warn and Strict only
-	// emit a diagnostic to stderr (validateFields in logger.go); Strict differs
-	// from Warn only in the wording of that diagnostic, and the offending field
-	// is still logged.
+	// FieldValidationStrict treats non-conforming keys as errors;
+	// like Warn, it only emits a stderr diagnostic (validateFields in logger.go)
+	// and the offending field is still logged.
 	FieldValidationStrict
 )
 
@@ -38,20 +32,16 @@ const (
 	// NamingConventionAny accepts any valid field key (default).
 	NamingConventionAny FieldNamingConvention = iota
 
-	// NamingConventionSnakeCase expects field keys in snake_case format.
-	// Example: user_id, first_name, created_at
+	// NamingConventionSnakeCase expects snake_case keys (user_id, first_name, created_at).
 	NamingConventionSnakeCase
 
-	// NamingConventionCamelCase expects field keys in camelCase format.
-	// Example: userId, firstName, createdAt
+	// NamingConventionCamelCase expects camelCase keys (userId, firstName, createdAt).
 	NamingConventionCamelCase
 
-	// NamingConventionPascalCase expects field keys in PascalCase format.
-	// Example: UserId, FirstName, CreatedAt
+	// NamingConventionPascalCase expects PascalCase keys (UserId, FirstName, CreatedAt).
 	NamingConventionPascalCase
 
-	// NamingConventionKebabCase expects field keys in kebab-case format.
-	// Example: user-id, first-name, created-at
+	// NamingConventionKebabCase expects kebab-case keys (user-id, first-name, created-at).
 	NamingConventionKebabCase
 )
 
@@ -95,21 +85,20 @@ type FieldValidationConfig struct {
 	// Convention specifies the expected naming convention for field keys.
 	Convention FieldNamingConvention
 
-	// AllowCommonAbbreviations allows common abbreviations like ID, URL, HTTP
-	// even when they don't strictly match the naming convention.
+	// AllowCommonAbbreviations allows common abbreviations like ID, URL,
+	// HTTP even when they don't match the convention.
 	AllowCommonAbbreviations bool
 
-	// EnableSecurityValidation enables strict security validation including
-	// Log4Shell detection, homograph attack detection, and overlong UTF-8 checks.
-	// It only takes effect when Mode is not FieldValidationNone, since None
-	// short-circuits before security checks run. Note: the zero value is false,
+	// EnableSecurityValidation enables strict security validation including Log4Shell detection,
+	// homograph attack detection, and overlong UTF-8 checks.
+	// It only takes effect when Mode is not FieldValidationNone,
+	// since None short-circuits before security checks run. The zero value is false,
 	// so a literal FieldValidationConfig{} silently disables security validation;
 	// prefer DefaultFieldValidationConfig() (which sets this true).
 	EnableSecurityValidation bool
 }
 
-// DefaultFieldValidationConfig returns the default field validation configuration
-// which disables validation.
+// DefaultFieldValidationConfig returns the default configuration, which disables field validation.
 func DefaultFieldValidationConfig() *FieldValidationConfig {
 	return &FieldValidationConfig{
 		Mode:                     FieldValidationNone,
@@ -139,12 +128,12 @@ func StrictCamelCaseConfig() *FieldValidationConfig {
 	}
 }
 
-// ValidateFieldKey validates a field key against the configured naming convention.
-// Returns an error describing the validation failure, or nil if valid.
-// Security validation (Log4Shell detection, homograph attack detection,
-// overlong UTF-8 checks) runs only when BOTH Mode is not FieldValidationNone
-// AND EnableSecurityValidation is true — the flag's zero value (false) skips
-// it even in strict mode, and Mode None short-circuits before it runs.
+// ValidateFieldKey validates a field key against the configured naming convention,
+// returning an error describing the failure or nil if valid.
+//
+// Security validation (Log4Shell, homograph, overlong UTF-8) only runs when BOTH conditions hold:
+// Mode is not FieldValidationNone AND EnableSecurityValidation is true —
+// the flag's zero value skips it even in strict mode; Mode None short-circuits before it runs.
 //
 // Returns errors:
 //   - Empty key error: when the key is an empty string
@@ -222,7 +211,9 @@ func isCommonAbbreviation(key string) bool {
 	for _, suffix := range commonSuffixes {
 		if strings.HasSuffix(lowerKey, suffix) {
 			prefix := key[:len(key)-len(suffix)]
-			if len(prefix) > 0 && isValidPrefix(prefix) {
+			// The prefix must satisfy the same snake_case rules as the whole key (isValidDelimitedCase)
+			// — the whitelist must relax nothing, so "user__url" is rejected.
+			if isValidDelimitedCase(prefix, '_') {
 				return true
 			}
 		}
@@ -231,36 +222,10 @@ func isCommonAbbreviation(key string) bool {
 	return false
 }
 
-// isValidPrefix checks that the prefix before a suffix is a valid identifier
-// (lowercase letters, digits, underscores for snake_case; no consecutive underscores).
-func isValidPrefix(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	hasUnderscore := false
-	for i, r := range s {
-		if r == '_' {
-			if hasUnderscore {
-				return false
-			}
-			hasUnderscore = true
-		} else {
-			hasUnderscore = false
-			if !unicode.IsLower(r) && !unicode.IsDigit(r) {
-				return false
-			}
-		}
-		if i == 0 && unicode.IsDigit(r) {
-			return false
-		}
-	}
-	return true
-}
-
-// isValidDelimitedCase validates a lowercase identifier using sep as the word
-// separator ('_' for snake_case, '-' for kebab-case). The separator may not
-// appear at the start, end, or consecutively; every other rune must be a
-// lowercase letter or digit, and the first rune must be a letter.
+// isValidDelimitedCase validates a lowercase identifier using sep as the word separator:
+// '_' for snake_case, '-' for kebab-case. The separator may not appear at the start or end,
+// and may not appear consecutively; every other rune must be a lowercase letter or digit.
+// The first rune must be a letter.
 func isValidDelimitedCase(s string, sep rune) bool {
 	if len(s) == 0 {
 		return false
@@ -297,17 +262,17 @@ func isValidDelimitedCase(s string, sep rune) bool {
 
 func isValidSnakeCase(s string) bool { return isValidDelimitedCase(s, '_') }
 
-// isValidCamelOrPascal validates a mixed-case identifier of letters and digits
-// whose first rune is lowercase (firstLower true → camelCase) or uppercase
-// (firstLower false → PascalCase).
+// isValidCamelOrPascal validates a mixed-case identifier of letters and digits;
+// the first rune is lowercase (firstLower true → camelCase)
+// or uppercase (firstLower false → PascalCase).
 func isValidCamelOrPascal(s string, firstLower bool) bool {
 	if len(s) == 0 {
 		return false
 	}
 
 	// First character must be a letter of the required case.
-	// Decode the full first rune (not just s[0]) so a multi-byte leading rune
-	// is classified correctly; len(s) == 0 is already rejected above.
+	// Decode the full first rune (not just s[0]) so a multi-byte leading rune is classified correctly;
+	// len(s) == 0 is already rejected above.
 	firstRune, _ := utf8.DecodeRuneInString(s)
 	if firstLower {
 		if !unicode.IsLower(firstRune) {

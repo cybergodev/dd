@@ -146,9 +146,28 @@ func TestHasNestedQuantifiers(t *testing.T) {
 		{"nested plus on quantified group", "(a+)+", 10000, true},
 		{"nested star on quantified group", "(a*)*", 10000, true},
 		{"consecutive quantifiers", "a++", 10000, true},
-		{"consecutive quantifiers with question", "a+?", 10000, true},
+		// "a+?" is the LAZY form of "a+", not a nested quantifier: RE2
+		// compiles and executes it linearly. It (and the other non-greedy
+		// idioms below) were historically misrejected as ReDoS.
+		{"lazy quantifier plus", "a+?", 10000, false},
+		{"lazy quantifier star", "a*?", 10000, false},
+		{"lazy quantifier on group", "(?:ab)+?c", 10000, false},
+		{"lazy quoted pair", `".*?"`, 10000, false},
+		{"lazy bounded range", "a{1,3}?", 10000, false},
+		{"lazy double question rejected by compile only", "a*??", 10000, false},
 		{"quantified quantifier", "a{1,2}+", 10000, true},
 		{"nested quantifier with alternation", "(a+|b+)+", 10000, true},
+
+		// Character classes are literal: braces and quantifiers inside them
+		// are members, not operators.
+		{"braces inside class", "[{}]", 10000, false},
+		{"quantifiers inside class", "[+*?]", 10000, false},
+		{"escaped closing bracket in class", `[\]]+`, 10000, false},
+
+		// Literal (non-quantifier) braces outside classes
+		{"literal brace content", "x{a}y", 10000, false},
+		{"unterminated brace", "a{2", 10000, false},
+		{"empty brace", "a{}", 10000, false},
 
 		// Open-ended ranges on groups
 		{"open range on quantified group", "(a+){1,}", 10000, true},
@@ -161,6 +180,7 @@ func TestHasNestedQuantifiers(t *testing.T) {
 		// Safe patterns with reasonable ranges
 		{"reasonable range", "a{1,100}", 10000, false},
 		{"reasonable range in group", "(abc){1,50}", 10000, false},
+		{"escaped atom after quantifier", `a*\d+`, 10000, false},
 
 		// Edge cases
 		{"empty pattern", "", 10000, false},
@@ -213,7 +233,7 @@ func TestValidateQuantifierRange(t *testing.T) {
 	}
 }
 
-func TestParseInt(t *testing.T) {
+func TestParseCount(t *testing.T) {
 	tests := []struct {
 		input    string
 		expected int
@@ -231,7 +251,7 @@ func TestParseInt(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
-			result, err := ParseInt(tt.input)
+			result, err := parseCount(tt.input)
 			if tt.hasError {
 				if err == nil {
 					t.Errorf("ParseInt(%q) expected error, got nil", tt.input)
@@ -257,5 +277,27 @@ func TestAllPatternsCompile(t *testing.T) {
 	InitPatterns()
 	if len(CompiledFullPatterns) != len(AllPatterns) {
 		t.Errorf("len(CompiledFullPatterns) = %d, want %d — built-in patterns failed to compile (see stderr warnings)", len(CompiledFullPatterns), len(AllPatterns))
+	}
+}
+
+// TestFoldKeyToASCII pins the Unicode key folding used by IsSensitiveKey's
+// security fallback: fullwidth forms fold to ASCII, accented Latin-1 letters
+// fold to their base letters, invalid bytes pass through.
+func TestFoldKeyToASCII(t *testing.T) {
+	tests := []struct {
+		in  string
+		out string
+	}{
+		{"ｐassword", "password"}, // fullwidth lowercase U+FF50 → p
+		{"ｕｓｅｒ_ｉｄ", "user_id"},   // fullwidth compound key
+		{"pássword", "password"}, // Latin-1 á folds after lowercase
+		{"ünïcode", "unicode"},   // multiple accented letters
+		{"plain", "plain"},       // pure ASCII returned unchanged
+		{"", ""},                 // empty unchanged
+	}
+	for _, tt := range tests {
+		if got := foldKeyToASCII(tt.in); got != tt.out {
+			t.Errorf("foldKeyToASCII(%q) = %q, want %q", tt.in, got, tt.out)
+		}
 	}
 }

@@ -17,7 +17,8 @@ const (
 	// Hooks can modify fields or abort logging by returning an error.
 	HookBeforeLog HookEvent = iota
 
-	// HookAfterLog is triggered after a log message is successfully written.
+	// HookAfterLog is triggered after a log message is written; it fires even when the write fails,
+	// with write errors reported via HookOnError.
 	HookAfterLog
 
 	// HookOnFilter is triggered when sensitive data is filtered.
@@ -65,10 +66,15 @@ type HookContext struct {
 	Message string
 
 	// Fields are the structured fields attached to the log entry (after filtering).
+	// A BeforeLog hook may modify field values in place by REPLACING the whole field,
+	// as with hookCtx.Fields[i] = dd.Any(key, v) or any typed constructor; the change reaches the output.
+	// Rebinding the slice itself (hookCtx.Fields = append(...)) only affects the hook's own view.
+	// Do not retain the pointer across trigger points:
+	// the logger allocates a fresh HookContext per event.
 	Fields []Field
 
-	// OriginalFields are the fields before sensitive data filtering.
-	// This allows hooks to access the original values if needed.
+	// OriginalFields are the fields before sensitive data filtering,
+	// so hooks can access the original values if needed.
 	OriginalFields []Field
 
 	// Error contains any error that occurred (for OnError events).
@@ -85,21 +91,33 @@ type HookContext struct {
 }
 
 // Hook is a function that is called during logging lifecycle events.
-// If a BeforeLog hook returns an error, the log entry is not written.
-// For other events, the error is logged but does not prevent the operation.
+// If a BeforeLog hook returns an error, the log entry is not written —
+// Fatal entries are the exception: they are never hook-suppressed, so the process terminates.
+// For other events, an error does not prevent the operation;
+// by default it is discarded and the remaining hooks for that event are skipped.
+// Register a HookErrorHandler via HookRegistry.SetErrorHandler to receive such errors;
+// with a handler set, all hooks run regardless of errors.
+//
+// RESTRICTION: a hook must not log through the same Logger it is registered on.
+// HookBeforeLog/HookAfterLog dispatch synchronously inside the logging call,
+// so a hook that logs re-enters dispatch and recurses without bound.
+// The logger detects this and writes the re-entrant entry without hooks,
+// bounded at one extra level; hook code must not rely on that fallback.
+// The detection counts library dispatch frames on the stack,
+// so logging through a DIFFERENT logger from inside a hook is also caught,
+// and that entry is likewise written without its hooks.
+// Single-shot events (HookOnRotate, HookOnClose) may log safely.
 type Hook func(ctx context.Context, hookCtx *HookContext) error
 
-// HookErrorHandler handles errors that occur during hook execution.
-// This allows custom error handling strategies such as logging, metrics,
-// or ignoring errors for non-critical hooks.
+// HookErrorHandler handles errors that occur during hook execution,
+// enabling custom strategies such as logging, metrics, or ignoring errors for non-critical hooks.
 //
 // Parameters:
 //   - event: The hook event type that triggered the error
 //   - hookCtx: The context provided to the hook
 //   - err: The error returned by the hook
 //
-// The handler should not panic. If it does, the panic will be recovered
-// and logged to stderr.
+// The handler should not panic. If it does, the panic will be recovered and logged to stderr.
 type HookErrorHandler func(event HookEvent, hookCtx *HookContext, err error)
 
 // HookRegistry manages a collection of hooks organized by event type.
@@ -142,6 +160,11 @@ func (r *HookRegistry) Add(event HookEvent, hook Hook) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// A zero-value &HookRegistry{} is otherwise usable (Trigger/Remove/Clear are nil-map safe);
+	// lazily creating the map keeps Add so too, instead of panicking on assignment to a nil map.
+	if r.hooks == nil {
+		r.hooks = make(map[HookEvent][]Hook)
+	}
 	r.hooks[event] = append(r.hooks[event], hook)
 }
 
@@ -160,11 +183,11 @@ func (r *HookRegistry) Remove(event HookEvent) {
 //   - If an error handler is set: all hooks are executed regardless of errors or panics;
 //     each error is passed to the error handler, and the first error is returned.
 //
-// For BeforeLog events, an error prevents the log from being written
-// regardless of whether an error handler is set.
+// For BeforeLog events, an error suppresses the log write, with or without an error handler.
+// Fatal entries are exempt:
+// they are written and terminate the process even when a BeforeLog hook returns an error.
 //
 // Panic Recovery: If a hook panics, the panic is recovered and converted to an error.
-// This ensures that a misbehaving hook cannot crash the application.
 // A panicking error handler is likewise recovered and returned as an error.
 func (r *HookRegistry) Trigger(ctx context.Context, event HookEvent, hookCtx *HookContext) (err error) {
 	if r == nil {
@@ -187,12 +210,10 @@ func (r *HookRegistry) Trigger(ctx context.Context, event HookEvent, hookCtx *Ho
 		hookErr := r.executeHookWithRecovery(ctx, hook, hookCtx, event)
 		if hookErr != nil {
 			if handler != nil {
-				// Call the error handler and continue to next hook.
-				// SEC-003: the handler is user code and is invoked from paths
-				// that run outside logCoreWithDepth's recover (Close, rotation
-				// callbacks, pre-core field processing), so it needs its own
-				// backstop — this is the behavior HookErrorHandler's doc
-				// already promises.
+				// Call the error handler and continue to next hook. SEC-003:
+				// the handler is user code and is invoked from paths that run outside logCoreWithDepth's recover (Close,
+				// rotation callbacks, pre-core field processing), so it needs its own backstop —
+				// this is the behavior HookErrorHandler's doc already promises.
 				if firstErr == nil {
 					if handlerErr := executeHandlerWithRecovery(handler, event, hookCtx, hookErr); handlerErr != nil {
 						firstErr = handlerErr
@@ -213,9 +234,8 @@ func (r *HookRegistry) Trigger(ctx context.Context, event HookEvent, hookCtx *Ho
 }
 
 // executeHandlerWithRecovery executes a hook error handler with panic recovery.
-// If the handler panics, the panic is recovered, logged to stderr, and returned
-// as an error — mirroring executeHookWithRecovery so a misbehaving error handler
-// cannot crash the application.
+// If the handler panics, the panic is recovered, logged to stderr, and returned as an error —
+// mirroring executeHookWithRecovery, so a misbehaving error handler cannot crash the application.
 func executeHandlerWithRecovery(handler HookErrorHandler, event HookEvent, hookCtx *HookContext, hookErr error) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -299,18 +319,7 @@ func (r *HookRegistry) Clear() {
 	r.hooks = make(map[HookEvent][]Hook)
 }
 
-// ClearFor removes all hooks for a specific event type.
-//
-// Deprecated: ClearFor is a duplicate of Remove (byte-for-byte the same
-// operation) kept only for backward compatibility; use Remove, which pairs
-// with Add like every other registry in this package.
-func (r *HookRegistry) ClearFor(event HookEvent) {
-	r.Remove(event)
-}
-
-// HooksConfig provides a struct-based configuration for creating hook registries.
-// This follows the project's design guidelines favoring struct-based configuration
-// over fluent API patterns.
+// HooksConfig provides struct-based configuration for creating a HookRegistry.
 //
 // Example:
 //
@@ -340,7 +349,7 @@ type HooksConfig struct {
 }
 
 // NewHooksFromConfig creates a HookRegistry from the configuration.
-// This is the recommended way to create a hook registry with multiple hooks.
+// It is the recommended way to register multiple hooks at once.
 func NewHooksFromConfig(cfg HooksConfig) *HookRegistry {
 	registry := NewHookRegistry()
 	if cfg.ErrorHandler != nil {

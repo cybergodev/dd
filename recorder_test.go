@@ -1,7 +1,9 @@
 package dd
 
 import (
+	"errors"
 	"testing"
+	"time"
 )
 
 func TestLoggerRecorder_Levels(t *testing.T) {
@@ -87,7 +89,7 @@ func TestLoggerRecorder_ContainsMessage(t *testing.T) {
 	}
 }
 
-// TestLoggerRecorder_Clear was removed: coverage_test.go
+// TestLoggerRecorder_ClearComplete (this file) covers the post-Clear state.
 // TestLoggerRecorder_ClearComplete asserts the same post-Clear state plus
 // LastEntry/EntriesAtLevel.
 
@@ -273,5 +275,104 @@ func TestLoggerRecorder_QuotedFieldValues(t *testing.T) {
 	}
 	if got, ok := recorder.GetFieldValue("spaced").(string); !ok || got != "hello world" {
 		t.Errorf("GetFieldValue(spaced) = %v, want %q (surrounding quotes must be stripped)", recorder.GetFieldValue("spaced"), "hello world")
+	}
+}
+
+// TestLoggerRecorder_ClearComplete pins the complete post-Clear state:
+// count, HasEntries, LastEntry and EntriesAtLevel all reset.
+func TestLoggerRecorder_ClearComplete(t *testing.T) {
+	recorder := NewLoggerRecorder()
+	logger, err := recorder.NewLogger()
+	if err != nil {
+		t.Fatalf("NewLogger() error: %v", err)
+	}
+	defer func() { _ = logger.Close() }() // best-effort cleanup
+
+	logger.InfoWith("test", String("key", "value"))
+	logger.Warn("warn")
+
+	recorder.Clear()
+
+	if recorder.Count() != 0 {
+		t.Errorf("Count after clear = %d, want 0", recorder.Count())
+	}
+	if recorder.HasEntries() {
+		t.Error("HasEntries should be false after clear")
+	}
+	if recorder.LastEntry() != nil {
+		t.Error("LastEntry should be nil after clear")
+	}
+	if entries := recorder.EntriesAtLevel(LevelInfo); len(entries) != 0 {
+		t.Errorf("EntriesAtLevel after clear = %d, want 0", len(entries))
+	}
+}
+
+// TestLoggerRecorder_AllFieldTypes pins ContainsField/GetFieldValue across
+// every field type.
+func TestLoggerRecorder_AllFieldTypes(t *testing.T) {
+	recorder := NewLoggerRecorder()
+	logger, err := recorder.NewLogger()
+	if err != nil {
+		t.Fatalf("NewLogger() error: %v", err)
+	}
+	defer func() { _ = logger.Close() }() // best-effort cleanup
+
+	logger.InfoWith("all types",
+		Bool("bool", true),
+		Int("int", 42),
+		Float64("float", 3.14),
+		String("string", "hello"),
+		Duration("duration", 5*time.Second),
+		Time("time", time.Now()),
+		Err(errors.New("test error")),
+	)
+
+	for _, key := range []string{"bool", "duration", "error"} {
+		if !recorder.ContainsField(key) {
+			t.Errorf("Should contain %s field", key)
+		}
+	}
+
+	if val := recorder.GetFieldValue("bool"); val == nil {
+		t.Error("GetFieldValue('bool') should return non-nil")
+	}
+}
+
+// Regression: dd's JSON output nests structured fields under the "fields"
+// key; the recorder used to record that whole object as a single "fields"
+// field, so ContainsField/GetFieldValue never saw the individual keys.
+func TestRecorderJSONNestedFields(t *testing.T) {
+	recorder := NewLoggerRecorder()
+	recorder.SetFormat(FormatJSON)
+	logger, err := recorder.NewLogger(JSONConfig())
+	if err != nil {
+		t.Fatalf("NewLogger() error = %v", err)
+	}
+	defer func() { _ = logger.Close() }() // best-effort cleanup
+
+	logger.InfoWith("HTTP request",
+		String("method", "GET"),
+		Int("status", 200),
+	)
+
+	entries := recorder.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("captured %d entries, want 1 (raw: %v)", len(entries), entries)
+	}
+	if entries[0].Message != "HTTP request" {
+		t.Errorf("Message = %q, want %q", entries[0].Message, "HTTP request")
+	}
+	if !recorder.ContainsField("method") {
+		t.Error("ContainsField(method) = false, want true")
+	}
+	if got := recorder.GetFieldValue("method"); got != "GET" {
+		t.Errorf("GetFieldValue(method) = %v, want GET", got)
+	}
+	if !recorder.ContainsField("status") {
+		t.Error("ContainsField(status) = false, want true")
+	}
+	// The wrapper object itself must not surface as a field.
+	if recorder.ContainsField("fields") {
+		t.Error(`ContainsField("fields") = true, want false (nested object must be flattened)`)
 	}
 }

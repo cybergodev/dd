@@ -1,6 +1,9 @@
 package dd
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -10,10 +13,6 @@ import (
 
 	"github.com/cybergodev/dd/internal"
 )
-
-// NOTE: TestSensitiveDataFilter, TestBasicSensitiveDataFilter, and TestDefaultSecurityConfig
-// are now in dd_test.go to avoid duplication. This file contains specialized
-// security tests that are not in the main test file.
 
 // ============================================================================
 // EMPTY FILTER TESTS
@@ -290,7 +289,7 @@ func TestFilterClone(t *testing.T) {
 	}
 
 	// Modify clone
-	clone.AddPattern(`test_pattern=\w+`)
+	_ = clone.AddPattern(`test_pattern=\w+`) // no meaningful recovery for a test call
 
 	// Original should not be affected
 	if original.PatternCount() == clone.PatternCount() {
@@ -583,7 +582,7 @@ func TestConcurrentFilterAccess(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			filter.AddPattern(`test\d+`)
+			_ = filter.AddPattern(`test\d+`) // no meaningful recovery for a test call
 		}(i)
 	}
 
@@ -629,7 +628,7 @@ func TestSecurityIntegrationWithLogger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Test message filtering
 	logger.Info("User password: secret123")
@@ -656,7 +655,7 @@ func TestSecurityMessageSizeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Create message larger than limit
 	largeMessage := strings.Repeat("A", 200)
@@ -684,7 +683,7 @@ func TestSecurityFieldFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Test structured field filtering
 	logger.InfoWith("User login",
@@ -928,7 +927,7 @@ func TestPhoneNumberFieldFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Test phone number field filtering
 	logger.InfoWith("User contact",
@@ -1167,7 +1166,7 @@ func TestDatabaseConnectionFieldFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Test database connection field filtering
 	logger.InfoWith("Database connection established",
@@ -1207,7 +1206,7 @@ func TestDatabaseConnectionInMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Test database connection strings in message text
 	logger.Info("Connecting to mysql://user:pass@localhost:3306/db")
@@ -1495,7 +1494,7 @@ func TestSecurityPresetConfigs(t *testing.T) {
 }
 
 func TestSecurityConfigClone(t *testing.T) {
-	// Merges the former boundary_test.go TestSecurityConfigClone (scalar-field
+	// SecurityConfig clone contract (scalar-field
 	// independence on DefaultSecurityConfig) and the former
 	// TestSecurityConfigCloning (filter independence on HealthcareConfig) into
 	// one parameterized check across every preset: Clone() must deep-copy both
@@ -1529,7 +1528,7 @@ func TestSecurityConfigClone(t *testing.T) {
 			// Filter independence: adding a pattern to the clone must not change
 			// the original's pattern count.
 			originalCount := p.config.SensitiveFilter.PatternCount()
-			clone.SensitiveFilter.AddPattern(`test_pattern_clone=\w+`)
+			_ = clone.SensitiveFilter.AddPattern(`test_pattern_clone=\w+`) // no meaningful recovery for a test call
 			if p.config.SensitiveFilter.PatternCount() != originalCount {
 				t.Error("Modifying clone's filter should not affect original")
 			}
@@ -1606,7 +1605,7 @@ func TestPresetConfigsHaveMaxWriters(t *testing.T) {
 		{"HealthcareConfig", HealthcareConfig()},
 		{"FinancialConfig", FinancialConfig()},
 		{"GovernmentConfig", GovernmentConfig()},
-		{"DefaultSecureConfig", DefaultSecureConfig()},
+		{"SecurityConfigForLevel(Standard)", SecurityConfigForLevel(SecurityLevelStandard)},
 		{"DefaultSecurityConfig", DefaultSecurityConfig()},
 	}
 
@@ -1743,5 +1742,459 @@ func TestRateLimitConfigWiringDropsMessages(t *testing.T) {
 		t.Fatalf("rate limiter did not drop any message: %d/%d written", n, total)
 	} else if n < 10 {
 		t.Errorf("expected at least the per-second budget (10) to pass, got %d", n)
+	}
+}
+
+// TestSensitiveDataFilterBoundary pins nil-receiver safety and the pattern
+// add/count/clear contracts of SensitiveDataFilter.
+func TestSensitiveDataFilterBoundary(t *testing.T) {
+	t.Run("AddPattern/AddPatterns on nil filter", func(t *testing.T) {
+		var f *SensitiveDataFilter
+		if err := f.AddPattern("test"); !errors.Is(err, ErrNilFilter) {
+			t.Errorf("nil AddPattern() = %v, want ErrNilFilter", err)
+		}
+		if err := f.AddPatterns("test"); !errors.Is(err, ErrNilFilter) {
+			t.Errorf("nil AddPatterns() = %v, want ErrNilFilter", err)
+		}
+	})
+
+	t.Run("AddPattern empty and too long", func(t *testing.T) {
+		f := NewSensitiveDataFilter()
+		if err := f.AddPattern(""); !errors.Is(err, ErrEmptyPattern) {
+			t.Errorf("AddPattern('') = %v, want ErrEmptyPattern", err)
+		}
+		longPattern := strings.Repeat("a", 10001)
+		if err := f.AddPattern(longPattern); !errors.Is(err, ErrPatternTooLong) {
+			t.Errorf("AddPattern(too long) = %v, want ErrPatternTooLong", err)
+		}
+	})
+
+	t.Run("AddPatterns skips empty", func(t *testing.T) {
+		f := NewSensitiveDataFilter()
+		initial := f.PatternCount()
+		if err := f.AddPatterns("", "valid_pattern_test", ""); err != nil {
+			t.Errorf("AddPatterns() error: %v", err)
+		}
+		if f.PatternCount() != initial+1 {
+			t.Errorf("PatternCount() = %d, want %d+1", f.PatternCount(), initial)
+		}
+	})
+
+	t.Run("nil receiver accessors are safe", func(t *testing.T) {
+		var f *SensitiveDataFilter
+		if f.PatternCount() != 0 {
+			t.Error("nil PatternCount() should be 0")
+		}
+		if f.IsEnabled() {
+			t.Error("nil IsEnabled() should be false")
+		}
+		f.Enable()  // Should not panic
+		f.Disable() // Should not panic
+	})
+
+	t.Run("ClearPatterns", func(t *testing.T) {
+		f := NewSensitiveDataFilter()
+		f.ClearPatterns()
+		if f.PatternCount() != 0 {
+			t.Errorf("PatternCount() after Clear = %d, want 0", f.PatternCount())
+		}
+	})
+}
+
+// TestSecurityLevelPresets pins the two shipped security presets as usable,
+// non-empty configurations.
+func TestSecurityLevelPresets(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *SecurityConfig
+	}{
+		{"Standard", SecurityConfigForLevel(SecurityLevelStandard)},
+		{"Default", DefaultSecurityConfig()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.config
+			if cfg == nil {
+				t.Fatal("Config should not be nil")
+			}
+			if cfg.MaxMessageSize <= 0 {
+				t.Error("MaxMessageSize should be positive")
+			}
+			if cfg.MaxWriters <= 0 {
+				t.Error("MaxWriters should be positive")
+			}
+			if cfg.SensitiveFilter == nil {
+				t.Error("SensitiveFilter should not be nil")
+			}
+		})
+	}
+}
+
+// TestFilterPerformanceMetrics pins the filter performance counters: totals,
+// redaction tracking and average latency.
+func TestFilterPerformanceMetrics(t *testing.T) {
+	t.Run("GetFilterStats returns metrics", func(t *testing.T) {
+		filter := newBasicSensitiveDataFilter()
+
+		filter.Filter("hello world")
+		filter.Filter("password=secret123")
+		filter.Filter("normal text")
+
+		stats := filter.GetFilterStats()
+
+		if stats.TotalFiltered != 3 {
+			t.Errorf("Expected TotalFiltered=3, got %d", stats.TotalFiltered)
+		}
+		if stats.PatternCount == 0 {
+			t.Error("Expected PatternCount > 0")
+		}
+		if !stats.Enabled {
+			t.Error("Expected Enabled=true")
+		}
+	})
+
+	t.Run("redactions are tracked", func(t *testing.T) {
+		filter := newBasicSensitiveDataFilter()
+
+		filter.Filter("password=test123")
+		filter.Filter("normal text without sensitive data")
+
+		stats := filter.GetFilterStats()
+
+		if stats.TotalFiltered != 2 {
+			t.Errorf("Expected TotalFiltered=2, got %d", stats.TotalFiltered)
+		}
+		if stats.TotalRedactions < 1 {
+			t.Errorf("Expected TotalRedactions >= 1, got %d", stats.TotalRedactions)
+		}
+	})
+
+	t.Run("average latency is calculated", func(t *testing.T) {
+		filter := newBasicSensitiveDataFilter()
+
+		for range 100 {
+			filter.Filter("test message with some content")
+		}
+
+		stats := filter.GetFilterStats()
+
+		if stats.TotalFiltered != 100 {
+			t.Errorf("Expected TotalFiltered=100, got %d", stats.TotalFiltered)
+		}
+		if stats.AverageLatency == 0 {
+			t.Error("Expected AverageLatency > 0")
+		}
+	})
+}
+
+// ============================================================================
+// FILTER BEHAVIOR TABLE
+// ============================================================================
+
+// TestSensitiveDataFilter pins redaction behavior of the full and basic
+// filters across credential, token, card, email and clean inputs.
+func TestSensitiveDataFilter(t *testing.T) {
+	tests := []struct {
+		name     string
+		filter   *SensitiveDataFilter
+		input    string
+		contains string
+	}{
+		// Full filter
+		{"full/password", NewSensitiveDataFilter(), "password=secret123", "[REDACTED]"},
+		{"full/api_key", NewSensitiveDataFilter(), "api_key=sk-1234567890", "[REDACTED]"},
+		{"full/credit_card", NewSensitiveDataFilter(), "card number: 4532015112830366", "[REDACTED]"},
+		{"full/email", NewSensitiveDataFilter(), "email: user@example.com", "[REDACTED]"},
+		{"full/normal_text", NewSensitiveDataFilter(), "hello world", "hello world"},
+		// Basic filter
+		{"basic/password", newBasicSensitiveDataFilter(), "password=secret123", "[REDACTED]"},
+		{"basic/token", newBasicSensitiveDataFilter(), "token=abc123xyz", "[REDACTED]"},
+		{"basic/api_key", newBasicSensitiveDataFilter(), "api_key=sk-1234567890", "[REDACTED]"},
+		{"basic/normal_text", newBasicSensitiveDataFilter(), "username=john_doe", "username=john_doe"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if result := tt.filter.Filter(tt.input); !strings.Contains(result, tt.contains) {
+				t.Errorf("Expected %q in result, got: %s", tt.contains, result)
+			}
+		})
+	}
+}
+
+// TestHookOnFilterFiresOnRedaction verifies that the previously-never-triggered
+// HookOnFilter event now fires when sensitive data is redacted, carrying the
+// redacted field's key (never its value).
+func TestHookOnFilterFiresOnRedaction(t *testing.T) {
+	var buf bytes.Buffer
+	cfg := DefaultConfig()
+	cfg.Level = LevelInfo
+	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+	cfg.Security = DefaultSecurityConfig()
+
+	var fired int
+	var seenKey string
+
+	logger, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	_ = logger.AddHook(HookOnFilter, func(ctx context.Context, h *HookContext) error { // no meaningful recovery for a test call
+		fired++
+		if h.Metadata != nil {
+			if k, ok := h.Metadata["field"].(string); ok {
+				seenKey = k
+			}
+		}
+		return nil
+	})
+
+	// "password" is a sensitive key → its value is redacted → HookOnFilter fires.
+	logger.InfoWith("login attempt", String("password", "secret123"))
+	// Non-sensitive content → no redaction → hook must not fire.
+	logger.InfoWith("plain message", String("user", "alice"))
+	_ = logger.Close() // best-effort cleanup
+
+	if fired != 1 {
+		t.Fatalf("HookOnFilter fired %d time(s), want 1 (once for the redacted field)", fired)
+	}
+	if seenKey != "password" {
+		t.Errorf("HookOnFilter metadata field = %q, want %q", seenKey, "password")
+	}
+	// The sensitive value must never reach the output.
+	if strings.Contains(buf.String(), "secret123") {
+		t.Error("redacted value leaked to the output")
+	}
+}
+
+// ============================================================================
+// SECURITY LEVELS
+// ============================================================================
+
+// TestSecurityLevelString pins the SecurityLevel String() table including
+// the unknown-value fallback.
+func TestSecurityLevelString(t *testing.T) {
+	tests := []struct {
+		level    SecurityLevel
+		expected string
+	}{
+		{SecurityLevelDevelopment, "Development"},
+		{SecurityLevelBasic, "Basic"},
+		{SecurityLevelStandard, "Standard"},
+		{SecurityLevelStrict, "Strict"},
+		{SecurityLevelParanoid, "Paranoid"},
+		{SecurityLevel(999), "Unknown"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.expected, func(t *testing.T) {
+			if got := tt.level.String(); got != tt.expected {
+				t.Errorf("SecurityLevel(%d).String() = %q, want %q", tt.level, got, tt.expected)
+			}
+		})
+	}
+}
+
+// TestSecurityConfigForLevel pins SecurityConfigForLevel producing usable
+// configs for every non-development level.
+func TestSecurityConfigForLevel(t *testing.T) {
+	tests := []struct {
+		name  string
+		level SecurityLevel
+		nilOK bool // whether nil SecurityConfig is acceptable
+	}{
+		{"Development", SecurityLevelDevelopment, true},
+		{"Basic", SecurityLevelBasic, false},
+		{"Standard", SecurityLevelStandard, false},
+		{"Strict", SecurityLevelStrict, false},
+		{"Paranoid", SecurityLevelParanoid, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := SecurityConfigForLevel(tt.level)
+			if tt.nilOK {
+				// Development may return nil filter
+				return
+			}
+			if cfg == nil {
+				t.Fatalf("SecurityConfigForLevel(%v) returned nil", tt.level)
+			}
+			if cfg.MaxMessageSize <= 0 {
+				t.Error("MaxMessageSize should be positive")
+			}
+		})
+	}
+}
+
+// ============================================================================
+// FILTER LIFECYCLE
+// ============================================================================
+
+// TestSensitiveFilterClose pins the post-Close pass-through contract.
+func TestSensitiveFilterClose(t *testing.T) {
+	filter := NewSensitiveDataFilter()
+	filter.Enable()
+
+	// Filter should work before close
+	if result := filter.Filter("password=secret"); !strings.Contains(result, "[REDACTED]") {
+		t.Error("Filter should redact before close")
+	}
+
+	if completed := filter.Close(); !completed {
+		t.Log("Close did not complete within timeout")
+	}
+
+	// Filter should pass through after close
+	if result := filter.Filter("password=secret"); strings.Contains(result, "[REDACTED]") {
+		t.Error("Filter should not redact after close")
+	}
+}
+
+// TestSensitiveFilterNilReceiver pins nil-receiver safety of the lifecycle
+// accessors.
+func TestSensitiveFilterNilReceiver(t *testing.T) {
+	var filter *SensitiveDataFilter
+	if !filter.Close() {
+		t.Error("Close on nil should return true")
+	}
+	if !filter.WaitForGoroutines(time.Second) {
+		t.Error("WaitForGoroutines on nil should return true")
+	}
+	if count := filter.ActiveGoroutineCount(); count != 0 {
+		t.Errorf("ActiveGoroutineCount on nil = %d, want 0", count)
+	}
+}
+
+// TestSecurityFilterEnableDisable pins the Enable/Disable switch and its
+// effect on redaction.
+func TestSecurityFilterEnableDisable(t *testing.T) {
+	filter := NewSensitiveDataFilter()
+
+	t.Run("Enable", func(t *testing.T) {
+		filter.Disable()
+		filter.Enable()
+
+		if !filter.IsEnabled() {
+			t.Error("Filter should be enabled after Enable()")
+		}
+	})
+
+	t.Run("Disable", func(t *testing.T) {
+		filter.Enable()
+		filter.Disable()
+
+		if filter.IsEnabled() {
+			t.Error("Filter should be disabled after Disable()")
+		}
+	})
+
+	t.Run("IsEnabled", func(t *testing.T) {
+		filter.Enable()
+		if !filter.IsEnabled() {
+			t.Error("IsEnabled() should return true when enabled")
+		}
+
+		filter.Disable()
+		if filter.IsEnabled() {
+			t.Error("IsEnabled() should return false when disabled")
+		}
+	})
+
+	t.Run("FilterRespectsEnableDisable", func(t *testing.T) {
+		filter.Enable()
+		if result := filter.Filter("password=secret123"); !strings.Contains(result, "[REDACTED]") {
+			t.Error("Enabled filter should redact")
+		}
+
+		filter.Disable()
+		result := filter.Filter("password=secret123")
+		if strings.Contains(result, "[REDACTED]") {
+			t.Error("Disabled filter should not redact")
+		}
+		if result != "password=secret123" {
+			t.Errorf("Disabled filter should return original, got %s", result)
+		}
+	})
+}
+
+// TestFilterCacheTwoPhaseInsert pins the hash-staged cache insert: the first
+// sighting of a message stages only its hash (no cache entry), the second
+// sighting inserts the full entry, and the third hits. Filtering itself must
+// produce the identical redaction on every sighting — staging defers only
+// the caching, never the filter.
+func TestFilterCacheTwoPhaseInsert(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+	msg := "password=stage-1-unique"
+	before := filter.GetFilterStats().CacheHits
+
+	// 1st sighting: pipeline runs; nothing cached, so no hit.
+	if got := filter.Filter(msg); !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("1st sighting: got %q, want redaction", got)
+	}
+	hits1 := filter.GetFilterStats().CacheHits
+	if hits1 != before {
+		t.Fatalf("1st sighting must not hit the cache: hits %d, want %d", hits1, before)
+	}
+
+	// 2nd sighting: promotes to a full cache entry — still a miss.
+	if got := filter.Filter(msg); !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("2nd sighting: got %q, want redaction", got)
+	}
+	hits2 := filter.GetFilterStats().CacheHits
+	if hits2 != before {
+		t.Fatalf("2nd sighting must still miss: hits %d, want %d", hits2, before)
+	}
+
+	// 3rd sighting: entry is in place — hit.
+	if got := filter.Filter(msg); !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("3rd sighting: got %q, want redaction", got)
+	}
+	if hits3 := filter.GetFilterStats().CacheHits; hits3 != before+1 {
+		t.Fatalf("3rd sighting must hit the cache: hits %d, want %d", hits3, before+1)
+	}
+}
+
+// TestFilterCacheStagingConcurrent drives the staged-insert path under
+// concurrent unique-message traffic so the race detector covers the
+// seen-hash staging stores and promotions.
+func TestFilterCacheStagingConcurrent(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				msg := fmt.Sprintf("password=g%d-%d", id, i)
+				if got := filter.Filter(msg); !strings.Contains(got, "[REDACTED]") {
+					t.Errorf("input %q: got %q, want redaction", msg, got)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+// TestFilterCacheStagingAfterPatternMutation verifies a pattern mutation
+// invalidates both the cached entries and the staged hashes: a result cached
+// clean before AddPattern must be recomputed with the new pattern set.
+func TestFilterCacheStagingAfterPatternMutation(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+	msg := "account ref 42 marker"
+
+	// Warm through both sighting phases: result is clean under basic patterns.
+	for i := 0; i < 3; i++ {
+		if got := filter.Filter(msg); got != msg {
+			t.Fatalf("sighting %d: got %q, want unchanged %q", i+1, got, msg)
+		}
+	}
+
+	if err := filter.AddPattern(`(?i)marker`); err != nil {
+		t.Fatalf("AddPattern() error: %v", err)
+	}
+	if got := filter.Filter(msg); !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("after AddPattern: got %q, want redaction — stale cache reused", got)
 	}
 }

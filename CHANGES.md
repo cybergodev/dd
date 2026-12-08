@@ -4,6 +4,63 @@ All notable changes to the cybergodev/dd library will be documented in this file
 
 ---
 
+## v1.5.0 - Typed Field Union, Zero-Allocation Hot Path & Security Hardening (2026-12-08)
+
+### Breaking Changes
+- `Field` no longer carries an exported `Value any` — values live in a typed union and scalar kinds are box-free; migrate `field.Value` → `field.Get()`, `Field{Key: k, Value: v}` → `dd.Any(k, v)`
+- Removed deprecated `HookRegistry.ClearFor` — use `Remove`
+- Removed deprecated `DefaultSecureConfig` — use `SecurityConfigForLevel(SecurityLevelStandard)`
+
+### Added
+- Exported `FieldType` and kind constants (additive; all field constructors keep their signatures)
+- `MultiWriter.Flush` — `Logger.Flush()` now reaches buffered writers nested in a `MultiWriter`
+- `ErrNilLogger` sentinel returned by nil-logger configuration methods
+- README section "JSON Lines (JSONL) Guarantees" (single-line guarantees, PrettyPrint caveat, timestamp precision)
+- Regression coverage for redaction correctness, JSONL line integrity, full gzip verification, panic and nil-receiver safety
+
+### Fixed
+- Quoted credential pairs (`{"password": "x"}`) now redact like bare `key:value` forms; preset letter-only IDs (`user_id`, `transaction_id`, …) reach the redaction pre-gate
+- `FilterFieldValue` redacts non-string values under sensitive keys; key matching folds fullwidth/accented variants; inputs like `"fish"` no longer spuriously pass the credential pre-gate
+- Strict snake_case validation no longer bypassed via the abbreviation whitelist (`user__url`, `_user_id` no longer accepted)
+- NaN/±Inf render as `null` on every JSON path; invalid UTF-8 bytes are escaped so JSON lines stay valid UTF-8
+- Marshal-error fallback writes escaped error text — encoding failures can no longer forge log lines
+- JSON float/time text now matches `encoding/json`; map path normalizes durations and dedups duplicate keys last-wins
+- A panicking field `MarshalJSON` degrades to the fmt fallback instead of crashing the process or dropping the entry
+- `BufferedWriter` never splits a line across rotation boundaries; threshold flushes end at line boundaries (JSONL integrity)
+- Transient flush failure no longer permanently disables `BufferedWriter`; short writes surface as `io.ErrShortWrite`
+- `FileWriter` rotation recovers after a close error — no permanent `os.ErrClosed` rotation loop
+- `%` in the log path no longer corrupts backup naming; directory-read failure aborts rotation instead of overwriting the oldest backup
+- `MultiWriter.Close` no longer closes concurrently removed writers; panicking child writers are isolated per write
+- Gzip backup verification streams the entire archive — the CRC/ISIZE trailer is now actually checked
+- A vetoing `BeforeLog` hook error no longer suppresses `Fatal` entries or skips the fatal handler
+- Out-of-range `LevelResolver` values are clamped — `Fatal` entries can no longer be silently dropped
+- `AfterLog` hooks receive a fresh `HookContext` — no data race for hooks that retain it
+- Hook re-logging on the same logger is detected and bounded instead of overflowing the stack
+- Byte-rate-limit rejection rollback can no longer drive the token counter negative and over-admit
+- Clean container fields keep their native output shape; no spurious `HookOnFilter`/audit events
+- Legitimate lazy-quantifier regexes (`a*?`) are no longer rejected as ReDoS by `AddPattern`
+- Caller reporting re-learns the frame when capture lands inside the dd package
+- `IncludeTime` with an empty `TimeFormat` emits `DefaultTimeFormat` instead of a blank timestamp
+- `Recorder.EntriesAtLevel` deep-copies fields; zero-value `HookRegistry.Add` no longer panics
+- Nil-receiver guards across 32 `Logger` methods, 11 `LoggerRecorder` methods, and `LoggerEntry.WithFields`
+- Audit TEXT output sanitizes control characters; `VerifyAuditEvent` reports signature mismatches via `Error`
+- `Shutdown` drains filter goroutines before teardown (shared sequence with `Close`)
+
+### Performance
+- Zero-allocation structured logging: `StructuredLogging` −18% ns/op (104B/2 → 0B/0 allocs), `JSONCompact` −23% (128B/1 → 0B/0 allocs)
+- End-to-end text/JSON paths −14~−18% ns/op at 0 allocs; benchmark geomean −14%
+- Filter cache two-phase insert — unique-message streams skip the per-message cache allocation (was 41% of alloc objects on the `Infof` path)
+- Preset `WithFields` fields are security-filtered once per entry instead of per call (silent fallback when hooks/audit/validation are live)
+- Compact JSON writer fuses member separators/quotes/colons — ~12 fewer buffer calls per line
+
+### Changed
+- GoDoc normalized across all packages: factual corrections, documented error conditions, clause-boundary line breaks;
+- Hook error contract documented: non-`BeforeLog` hook errors are discarded with remaining hooks skipped; `HookErrorHandler` is the delivery channel
+- JSONL boundaries documented: oversized lines land whole in fresh rotation files, `PrettyPrint` breaks JSONL, `RFC3339Nano` for sub-second ordering
+- Examples expanded: `LoggerError` structured errors, direct `AuditEvent` construction, package-level lifecycle surface
+
+---
+
 ## v1.4.0 - API Unification, Lock-Free Filter Cache & Examples Overhaul (2026-10-07)
 
 ### Added

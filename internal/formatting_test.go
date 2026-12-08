@@ -175,7 +175,7 @@ func TestFormatWithMessage(t *testing.T) {
 			},
 			level:        LevelInfo,
 			message:      "test message",
-			fields:       []Field{{Key: "key", Value: "value"}},
+			fields:       []Field{NewStringField("key", "value")},
 			wantContains: []string{"INFO", "test message", "key=value"},
 		},
 		{
@@ -215,7 +215,7 @@ func TestFormatWithMessage(t *testing.T) {
 			},
 			level:        LevelError,
 			message:      "error message",
-			fields:       []Field{{Key: "error_code", Value: 500}},
+			fields:       []Field{NewIntField("error_code", 500)},
 			wantContains: []string{`"level":"ERROR"`, `"message":"error message"`, `"error_code"`},
 		},
 		{
@@ -435,8 +435,8 @@ func TestFormatPooledBuffers(t *testing.T) {
 				var fields []Field
 				if tt.withField {
 					fields = []Field{
-						{Key: "iteration", Value: i},
-						{Key: "data", Value: "test"},
+						NewIntField("iteration", i),
+						NewStringField("data", "test"),
 					}
 				}
 				result := formatter.FormatWithMessage(LevelInfo, 10, "test message", fields)
@@ -494,7 +494,7 @@ func TestFormatJSONSlowPath(t *testing.T) {
 		},
 	})
 	out := formatter.FormatWithMessage(LevelInfo, 0, "hello", []Field{
-		{Key: "complex", Value: map[string]any{"nested": 1}},
+		NewAnyField("complex", map[string]any{"nested": 1}),
 	})
 	if !strings.Contains(out, "hello") {
 		t.Errorf("JSON slow-path output missing message: %s", out)
@@ -572,5 +572,49 @@ func TestGetJSONOptions(t *testing.T) {
 	}
 	if opts.Indent != "    " {
 		t.Errorf("Expected indent '    ', got %q", opts.Indent)
+	}
+}
+
+// TestMessageFormatterFullPathAccessor pins the FullPath accessor mirror.
+func TestMessageFormatterFullPathAccessor(t *testing.T) {
+	f := NewMessageFormatter(&FormatterConfig{Format: LogFormatText, FullPath: true})
+	if !f.FullPath() {
+		t.Error("FullPath() = false, want true (configured)")
+	}
+}
+
+// TestEntryCallerPin pins the package-level EntryCaller: it reports the
+// caller's file:line (base name or full path per flag) without panicking.
+func TestEntryCallerPin(t *testing.T) {
+	for _, fullPath := range []bool{false, true} {
+		caller := EntryCaller(fullPath)
+		if caller == "" {
+			t.Errorf("EntryCaller(fullPath=%v) returned empty string", fullPath)
+		}
+	}
+}
+
+// TestFormatJSONDirectCompactMinimalMembers pins the compact direct writer's
+// first-member handling when the optional members are disabled: message
+// opens the object (`{"message":"`), and a following fields member must
+// continue with `,"fields":{` — never a second `{`.
+func TestFormatJSONDirectCompactMinimalMembers(t *testing.T) {
+	formatter := NewMessageFormatter(&FormatterConfig{
+		Format:       LogFormatJSON,
+		TimeFormat:   time.RFC3339,
+		IncludeTime:  false,
+		IncludeLevel: false,
+		JSON:         &JSONOptions{PrettyPrint: false},
+	})
+	line := formatter.FormatWithMessageBytes(LevelInfo, "", "hello",
+		[]Field{NewStringField("k", "v")})
+	got := line.String()
+	PutLineBuffer(line)
+
+	// No trailing newline: the newline is appended by writeMessageBuffer,
+	// not by the formatter.
+	want := `{"message":"hello","fields":{"k":"v"}}`
+	if got != want {
+		t.Errorf("compact minimal-member output:\n got %q\nwant %q", got, want)
 	}
 }

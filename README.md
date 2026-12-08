@@ -1,4 +1,4 @@
-# DD - High-Performance Go Logging Library
+# DD - Structured Logging for Go
 
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![Documentation](https://img.shields.io/badge/docs-cybergo.dev-blue.svg)](https://www.cybergo.dev/dd)
@@ -6,25 +6,25 @@
 [![License](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 [![Security](https://img.shields.io/badge/security-policy-blue.svg)](SECURITY.md)
 
-A production-grade high-performance Go logging library with zero external dependencies, designed for modern cloud-native applications.
+A thread-safe structured logging library for Go with zero external dependencies: text/JSON output, built-in sensitive-data filtering, file rotation, and HMAC-signed audit logging.
 
- **[中文文档](README_zh-CN.md)** | **[www.cybergo.dev/dd](https://www.cybergo.dev/dd)**
+**[中文文档](README_zh-CN.md)** | **[www.cybergo.dev/dd](https://www.cybergo.dev/dd)**
 
 ---
 
-## Key Features
+## Features
 
 | Feature | Description |
 |---------|-------------|
-| **High Performance** | Zero-allocation simple logging, buffer pooling, lock-free reads |
-| **Thread-Safe** | Atomic operations + lock-free design, fully concurrent-safe |
-| **Built-in Security** | Sensitive data filtering, injection attack prevention, log rate limiting |
-| **Structured Logging** | Type-safe fields, JSON/text formats, customizable field names |
-| **Smart Rotation** | Auto-rotate by size, auto-compress, auto-cleanup |
-| **Audit Logging** | Security event audit trail with optional HMAC integrity signing |
-| **Zero Dependencies** | Only Go standard library |
-| **Easy to Use** | Get started in 30 seconds with intuitive API |
-| **Cloud-Native** | JSON format compatible with ELK/Splunk/CloudWatch |
+| **Thread-Safe** | All methods safe for concurrent use; lock-free reads on hot paths |
+| **Zero-Allocation Hot Path** | Buffer pooling keeps simple, structured, and JSON logging at 0 allocs/op |
+| **Structured Logging** | Type-safe field constructors, text/JSON formats, customizable JSON field names |
+| **Sensitive-Data Filtering** | 69 built-in patterns (credentials, cards, tokens, JNDI/Log4Shell), custom regex support |
+| **Log Rate Limiting** | Per-second message/byte budgets with drop or sample strategies |
+| **File Output** | Size-based rotation, gzip compression, age/count retention |
+| **Audit & Integrity** | Security-event audit trail, per-line HMAC signing and verification |
+| **Lifecycle Hooks** | Before/after log, filter, rotate, close, and error hooks |
+| **Zero Dependencies** | Go standard library only |
 
 ---
 
@@ -36,11 +36,13 @@ go get github.com/cybergodev/dd
 
 **Requirements:** Go 1.25+
 
+API reference: [pkg.go.dev/github.com/cybergodev/dd](https://pkg.go.dev/github.com/cybergodev/dd)
+
 ---
 
 ## Quick Start
 
-### 30-Second Setup
+### Package-Level Functions
 
 ```go
 package main
@@ -48,12 +50,12 @@ package main
 import "github.com/cybergodev/dd"
 
 func main() {
-    // Zero setup - use package-level functions
+    // Zero setup - use package-level functions (default level: Info)
     dd.Debug("Debug message")  // Hidden by default (level is Info)
     dd.Info("Application started")
     dd.Warn("Cache miss")
     dd.Error("Connection failed")
-    // dd.Fatal("Critical error")  // Calls os.Exit(1)
+    // dd.Fatal("Critical error")  // Terminates the process via os.Exit(1)
 
     // Structured logging with fields
     dd.InfoWith("Request processed",
@@ -76,7 +78,6 @@ import (
 )
 
 func main() {
-    // Configure file output with rotation
     cfg := dd.DefaultConfig()
     cfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/app.log")}
 
@@ -101,16 +102,16 @@ func main() {
 ### Preset Configurations
 
 ```go
-// Production (default) - Info level, text format
+// Default - Info level, text format, caller info
 logger, err := dd.New(dd.DefaultConfig())
 
 // Development - Debug level, caller info
 logger, err := dd.New(dd.DevelopmentConfig())
 
-// Cloud-native - JSON format, debug level
+// JSON - JSON format, Debug level
 logger, err := dd.New(dd.JSONConfig())
 
-// Production preset - Info level, JSON format, RFC3339 timestamps
+// Production - Info level, JSON format, RFC3339 timestamps, caller info
 logger, err := dd.New(dd.ProductionConfig())
 ```
 
@@ -130,11 +131,11 @@ cfg.Format = dd.FormatJSON
 cfg.DynamicCaller = true  // Show caller file:line
 
 // File output with rotation
-fileTarget := dd.FileOutput("logs/app.log")
-fileTarget.MaxSizeMB = 100              // Rotate at 100MB
-fileTarget.MaxBackups = 10              // Keep 10 backups
-fileTarget.MaxAge = 30 * 24 * time.Hour // Delete after 30 days
-fileTarget.Compress = true              // Gzip old files
+fileTarget := dd.FileOutput("logs/app.log") // Defaults: 100MB / 10 backups / 30 days / no compress
+fileTarget.MaxSizeMB = 100                  // Rotate at 100MB
+fileTarget.MaxBackups = 10                  // Keep 10 backups
+fileTarget.MaxAge = 30 * 24 * time.Hour     // Delete after 30 days
+fileTarget.Compress = true                  // Gzip old files
 cfg.Targets = []dd.OutputTarget{fileTarget}
 
 logger, err := dd.New(cfg)
@@ -150,13 +151,14 @@ Use `cfg.Clone()` to derive independent copies from a base config:
 base := dd.DefaultConfig()
 base.Format = dd.FormatJSON
 
-appCfg := base.Clone() // Deep copy - safe to modify independently
+appCfg := base.Clone() // JSON/Sampling/Security/Hooks/Audit are deep-copied
 appCfg.Targets = []dd.OutputTarget{dd.FileOutput("app.log")}
 ```
 
 ### Output Targets
 
-The `Targets` field controls where log output goes. Use the helper constructors:
+The `Targets` field controls where log output goes. Use the helper constructors
+(an empty `Targets` writes to stdout):
 
 ```go
 cfg := dd.DefaultConfig()
@@ -170,7 +172,9 @@ logger, err := dd.New(cfg)
 
 ### Configure Package-Level Functions
 
-The package-level functions (`dd.Debug()`, `dd.Info()`, etc.) use a default logger. Use `InitDefault()` to customize its behavior:
+The package-level functions (`dd.Debug()`, `dd.Info()`, etc.) use a default
+logger. Use `InitDefault()` to customize its behavior (safe to call again to
+reconfigure; the previous default logger is closed after a short drain delay):
 
 ```go
 package main
@@ -222,8 +226,27 @@ if err != nil {
 }
 ```
 
-> **Note:** `cfg.JSON` is `nil` in `DefaultConfig()` and `DevelopmentConfig()`.
-> Initialize it before customizing: `cfg.JSON = dd.DefaultJSONOptions()`.
+> **Note:** `cfg.JSON` is `nil` in `DefaultConfig()` and `DevelopmentConfig()`
+> (the JSON and Production presets initialize it). To customize JSON output
+> from those presets, initialize first: `cfg.JSON = dd.DefaultJSONOptions()`.
+
+### JSON Lines (JSONL) Guarantees
+
+`FormatJSON` output is JSON Lines: every entry is exactly **one compact JSON
+object + `\n`**, written to each writer in a single `Write` call. Messages with
+newlines, control characters, or invalid UTF-8 are escaped, so a line is always
+parseable on its own. `BufferedWriter` flushes newline-terminated entries at
+line boundaries, so an entry is never split across a rotation boundary. Two
+caveats:
+
+- `cfg.JSON.PrettyPrint = true` spans multiple lines per entry — **not valid
+  JSONL**; keep it off for file targets consumed by aggregators/parsers.
+- Preset timestamps are second-precision (`RFC3339`). Set
+  `cfg.TimeFormat = time.RFC3339Nano` for sub-second ordering.
+
+The library is write-side only: reading JSONL files back (and per-line
+verification via `IntegritySigner.Verify`) is the caller's job — a
+`bufio.Scanner` (raise its buffer for lines over 64KB) or `json.Decoder` works.
 
 ---
 
@@ -232,7 +255,8 @@ if err != nil {
 ### Sensitive Data Filtering
 
 Sensitive-data filtering is **enabled by default** in every preset (`DefaultConfig()`,
-`DevelopmentConfig()`, `JSONConfig()`), using basic patterns:
+`DevelopmentConfig()`, `JSONConfig()`, `ProductionConfig()`) using the basic
+pattern set:
 
 ```go
 logger, err := dd.New(dd.DefaultConfig()) // Basic filtering already active
@@ -244,28 +268,30 @@ if err != nil {
 logger.Info("password=secret123")           // -> password=[REDACTED]
 logger.Info("api_key=sk-abc123")            // -> api_key=[REDACTED]
 logger.Info("credit_card=4532015112830366") // -> credit_card=[REDACTED]
-// Email addresses require full filtering:
+// Email addresses require the full filter:
 //   cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStandard)
 ```
 
 To change coverage, replace `cfg.Security` with one of the presets:
 
-| Security Level | Filter Type | Coverage |
-|----------------|-------------|----------|
-| `DefaultSecurityConfig()` | Basic | Passwords, API keys, credit cards, phone numbers, database URLs |
-| `SecurityConfigForLevel(SecurityLevelStandard)` | Full | All built-in patterns: JWTs, AWS keys, IPs, SSNs, emails, and more |
-| `HealthcareConfig()` | HIPAA | Full + PHI patterns (diagnosis codes, MRNs) |
-| `FinancialConfig()` | PCI-DSS | Full + financial data (SWIFT, IBAN, CVV, routing numbers) |
-| `GovernmentConfig()` | Government | Full + classified patterns (passports, licenses, case numbers) |
+| Preset | Filter | Coverage |
+|--------|--------|----------|
+| `DefaultSecurityConfig()` | Basic | 38 patterns: passwords, API keys and tokens (incl. AWS access keys), credit cards, SSN, phone numbers, database/message-queue connection strings, PEM private keys, JNDI injection |
+| `SecurityConfigForLevel(SecurityLevelStandard)` | Full | All 69 built-in patterns: adds emails, IP addresses (v4/v6), JWTs, obfuscated JNDI variants, international identifiers, and more |
+| `HealthcareConfig()` | Full + PHI | Standard plus extended healthcare patterns (diagnosis codes, MRN/patient IDs, HICN) |
+| `FinancialConfig()` | Full + PCI | Standard plus extended financial patterns (SWIFT/BIC, IBAN, CVV, bank account, ABA routing numbers) |
+| `GovernmentConfig()` | Full + Gov | Standard plus extended identity patterns (passports, driver's licenses, US Tax ID/EIN, UK NINO, Canadian SIN, case numbers) |
 
-Or use `SecurityConfigForLevel()` for programmatic selection:
+Or use `SecurityConfigForLevel()` for programmatic selection
+(each level only selects the sensitive-data filter; rate limiting, audit
+logging, and integrity signing are configured separately):
 
 ```go
 cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelDevelopment) // No filtering
 cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelBasic)       // Basic
 cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStandard)    // Standard (full filter)
-cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStrict)      // Strict
-cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelParanoid)    // Maximum
+cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelStrict)      // Strict: full + confidential/internal-ID patterns
+cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelParanoid)    // Maximum: strict + IDs, amounts, UUIDs
 ```
 
 ### Custom Patterns
@@ -278,8 +304,9 @@ filter.AddPatterns(
     `(?i)session_id[:\s=]+[^\s]+`,
 )
 
-// ...or extend the built-in filter
-// filter := dd.NewSensitiveDataFilter()
+// ...or extend a built-in filter:
+// filter := dd.NewSensitiveDataFilter()                 // full filter (all 69 patterns)
+// filter := dd.DefaultSecurityConfig().SensitiveFilter  // basic filter (38 patterns)
 // filter.AddPatterns(`(?i)internal_token[:\s=]+[^\s]+`)
 
 // NewCustomSensitiveDataFilter validates patterns up front and returns an error
@@ -310,7 +337,7 @@ filter.IsEnabled()
 filter.GetFilterStats()                    // dd.FilterStats: TotalFiltered, TotalRedactions, TotalTimeouts, PatternCount, ...
 ```
 
-### Disable Security (Max Performance)
+### Disable Filtering (Max Performance)
 
 ```go
 cfg := dd.DefaultConfig()
@@ -320,8 +347,8 @@ cfg.Security = dd.SecurityConfigForLevel(dd.SecurityLevelDevelopment)
 
 ### Log Rate Limiting
 
-Prevent log flooding under failure cascades (misbehaving components logging in a
-loop). Rate limiting is off by default; enable it via `SecurityConfig`:
+Prevent log flooding under failure cascades (misbehaving components logging in
+a loop). Rate limiting is off by default; enable it via `SecurityConfig`:
 
 ```go
 cfg := dd.DefaultConfig()
@@ -337,7 +364,7 @@ logger, err := dd.New(cfg)
 |----------|--------------------------|
 | `RateLimitStrategyDrop` | Drop excess messages (default) |
 | `RateLimitStrategySample` | Keep 1 in `SamplingRate` messages |
-| `RateLimitStrategyThrottle` | Currently behaves like Drop |
+| `RateLimitStrategyThrottle` | Currently behaves like Drop (the logger never blocks) |
 
 > Fatal-level messages always bypass rate limiting so a fatal log is never
 > silently dropped. With `Config.Audit` configured, over-limit events emit a
@@ -367,7 +394,7 @@ logger.InfoWith("All field types",
 ### Field Chaining
 
 ```go
-// Create logger with persistent fields
+// Create logger entry with persistent fields
 userLogger := logger.WithFields(
     dd.String("service", "user-api"),
     dd.String("version", "1.0.0"),
@@ -402,6 +429,7 @@ logger, err := dd.New(cfg)
 // Or use MultiWriter for advanced scenarios
 fileWriter, err := dd.NewFileWriter("logs/app.log", dd.DefaultFileWriterConfig())
 if err != nil { /* handle error */ }
+defer func() { _ = fileWriter.Close() }() // best-effort cleanup
 
 multiWriter := dd.NewMultiWriter(os.Stdout, fileWriter)
 
@@ -418,7 +446,7 @@ if err != nil { /* handle error */ }
 
 bufferedWriter, err := dd.NewBufferedWriter(fileWriter, dd.DefaultBufferedWriterConfig())
 if err != nil { /* handle error */ }
-defer bufferedWriter.Close()  // IMPORTANT: Flush on close
+defer func() { _ = bufferedWriter.Close() }() // IMPORTANT: flushes remaining data and closes the underlying writer
 
 cfg := dd.DefaultConfig()
 cfg.Targets = []dd.OutputTarget{dd.CustomOutput(bufferedWriter)}
@@ -433,9 +461,10 @@ if err != nil { /* handle error */ }
 
 fileWriter, err := dd.NewFileWriter("logs/dynamic.log", dd.DefaultFileWriterConfig())
 if err != nil { /* handle error */ }
+defer func() { _ = fileWriter.Close() }() // best-effort cleanup; the writer outlives AddWriter/RemoveWriter
 
-logger.AddWriter(fileWriter)        // Add at runtime
-logger.RemoveWriter(fileWriter)     // Remove at runtime
+if err := logger.AddWriter(fileWriter); err != nil { /* handle error */ }
+if err := logger.RemoveWriter(fileWriter); err != nil { /* handle error */ }
 
 fmt.Printf("Writers: %d\n", logger.WriterCount())
 ```
@@ -506,7 +535,7 @@ Hooks run at well-defined lifecycle points. Register them via `HooksConfig`:
 
 | Hook Event | Triggered when |
 |------------|----------------|
-| `HookBeforeLog` | Before a log entry is written (return an error to **abort** the entry) |
+| `HookBeforeLog` | Before a log entry is written (return an error to **abort** the entry; Fatal is exempt — it is always written so the process terminates) |
 | `HookAfterLog` | After a log entry is successfully written |
 | `HookOnFilter` | When sensitive data is redacted (carries the field key, never the value) |
 | `HookOnRotate` | When a log file is rotated |
@@ -540,10 +569,10 @@ cfg.Hooks = hooks
 logger, err := dd.New(cfg)
 
 // Register more hooks at runtime
-logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) error {
+if err := logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) error {
     fmt.Println("Log rotated")
     return nil
-})
+}); err != nil { /* handle error */ }
 ```
 
 > By default, hook execution stops at the first hook error. Set
@@ -555,8 +584,8 @@ logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) 
 
 ### Audit Events
 
-Attach an audit config to your logger so redactions, rate-limit events, and
-security violations are recorded as signed-or-plain audit events:
+Attach an audit config to your logger and sensitive-data redactions plus
+rate-limit events are recorded automatically as signed-or-plain audit events:
 
 ```go
 cfg := dd.DefaultConfig()
@@ -569,7 +598,9 @@ if err != nil { /* handle error */ }
 defer logger.Close()
 ```
 
-Or create a standalone audit logger for direct security event reporting:
+Or create a standalone audit logger to record your own security detections —
+redaction, rate limiting, ReDoS, security violations, path traversal, and
+integrity violations are provided as event vocabulary:
 
 ```go
 auditLogger, err := dd.NewAuditLogger(dd.DefaultAuditConfig())
@@ -615,6 +646,9 @@ if err == nil && result.Valid {
 ```
 
 > Wire the signer into audit output with `AuditConfig.IntegritySigner = signer`.
+> Each audit line is signed independently (no chaining): verification detects
+> edits to a line's content, not deletion or reordering — verify every line in
+> file order and check that sequence numbers are consecutive to catch those.
 > The signer maintains a monotonically increasing sequence number — see
 > `GetSequence()`, `ResetSequence()`, and `Stats()` for monitoring.
 
@@ -674,6 +708,7 @@ sampling.Thereafter = 10               // Then log 1 in every 10 (per second)
 cfg.Sampling = &sampling
 logger, err := dd.New(cfg)
 // Traffic below 100 messages/second is never sampled; only bursts are reduced.
+// Set Tick=0 for process-lifetime counters instead of per-second budgets.
 ```
 
 ### Field Validation
@@ -685,7 +720,8 @@ Enforce naming conventions on field keys:
 logger.SetFieldValidation(dd.StrictSnakeCaseConfig())
 
 // Also available: StrictCamelCaseConfig(), DefaultFieldValidationConfig()
-// Conventions: NamingConventionSnakeCase, CamelCase, PascalCase, KebabCase
+// Conventions: NamingConventionSnakeCase, NamingConventionCamelCase,
+//              NamingConventionPascalCase, NamingConventionKebabCase
 
 // Custom validation
 fv := &dd.FieldValidationConfig{
@@ -718,7 +754,7 @@ resolver := func(ctx context.Context) dd.LogLevel {
 // At construction time (Config.LevelResolver)
 cfg := dd.DefaultConfig()
 cfg.LevelResolver = resolver
-logger, _ := dd.New(cfg)
+logger, err := dd.New(cfg)
 
 // Or at runtime
 logger.SetLevelResolver(resolver)
@@ -726,17 +762,20 @@ logger.SetLevelResolver(resolver)
 
 ### Custom Fatal Handler
 
-`Fatal`/`Fatalf` terminate the process via `os.Exit(1)` — deferred functions do
-not run. Use `FatalHandler` to flush and clean up before exit:
+`Fatal`/`Fatalf` write the entry, flush and close the logger, then terminate
+the process via `os.Exit(1)` — deferred functions do not run. Set
+`FatalHandler` to take over the termination step; it runs after the logger is
+already flushed and closed, and **must terminate the process itself** (if it
+returns without exiting, execution continues normally and deferred functions run):
 
 ```go
 cfg := dd.DefaultConfig()
-var logger *dd.Logger
 cfg.FatalHandler = func() {
-    logger.Close()   // Flush buffered writers
+    // Logger is already flushed and closed here.
+    // Release your own resources, then exit:
     os.Exit(1)
 }
-logger, err = dd.New(cfg)
+logger, err := dd.New(cfg)
 ```
 
 ### Write Error Handling
@@ -755,7 +794,8 @@ logger.SetWriteErrorHandler(func(w io.Writer, err error) {
 Use `Shutdown` for clean shutdown with timeout:
 
 ```go
-logger, _ := dd.New(dd.DefaultConfig())
+logger, err := dd.New(dd.DefaultConfig())
+if err != nil { /* handle error */ }
 defer func() {
     ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
     defer cancel()
@@ -799,28 +839,6 @@ logger.JSON(myStruct)
 
 ---
 
-## Performance
-
-| Operation | Throughput | Memory/Op | Allocs/Op |
-|-----------|------------|-----------|-----------|
-| Simple Logging | ~3.0M ops/sec | 0 B | 0 |
-| Structured (3 fields) | ~1.5M ops/sec | 104 B | 2 |
-| JSON Format | ~1.4M ops/sec | 64 B | 1 |
-| Level Check | ~310M ops/sec | 0 B | 0 |
-| Concurrent (GOMAXPROCS=22) | ~7M ops/sec | 0 B | 0 |
-
-> Benchmarks use default config (security filtering enabled) writing to
-> `io.Discard`; measured on Intel Core Ultra 9 (22 cores). `Memory/Op` and
-> `Allocs/Op` are deterministic; throughput varies by hardware. Run
-> `go test -bench=. -benchmem` to reproduce.
-
-**Optimization Tips:**
-- Use `IsLevelEnabled()` before expensive operations: `if logger.IsDebugEnabled() { ... }`
-- Enable buffered writes for high-throughput scenarios
-- Disable security filtering in trusted environments
-
----
-
 ## API Reference
 
 ### Log Levels
@@ -831,7 +849,7 @@ logger.JSON(myStruct)
 | `dd.LevelInfo` | 1 | General operational messages (default) |
 | `dd.LevelWarn` | 2 | Warning conditions |
 | `dd.LevelError` | 3 | Error conditions |
-| `dd.LevelFatal` | 4 | Severe errors (calls os.Exit(1)) |
+| `dd.LevelFatal` | 4 | Severe errors (terminates the process) |
 
 ### Package-Level Functions
 
@@ -841,7 +859,7 @@ dd.Debug(args ...any)
 dd.Info(args ...any)
 dd.Warn(args ...any)
 dd.Error(args ...any)
-dd.Fatal(args ...any)  // Calls os.Exit(1)
+dd.Fatal(args ...any)  // Terminates the process
 
 // Formatted logging
 dd.Debugf(format string, args ...any)
@@ -856,7 +874,7 @@ dd.ErrorWith(msg string, fields ...dd.Field)
 // ... DebugWith, WarnWith, FatalWith
 
 // Global logger management
-dd.InitDefault(cfg ...Config) error  // Initialize default logger with config
+dd.InitDefault(cfg ...Config) error  // Initialize (or reconfigure) the default logger
 dd.SetDefault(logger *Logger)
 dd.Default() *Logger                 // Get default logger
 dd.DefaultWithErr() (*Logger, error) // Get default logger with init error
@@ -888,7 +906,7 @@ dd.GetSampling() *SamplingConfig
 
 // Lifecycle
 dd.Flush() error
-dd.Close() error                    // Close the default logger
+dd.Close() error                       // Close the default logger
 dd.Shutdown(ctx context.Context) error // Graceful close with timeout
 dd.AddWriter(w io.Writer) error
 dd.RemoveWriter(w io.Writer) error
@@ -1002,17 +1020,16 @@ dd.Any(key string, value any)        // Any type
 // Preset configs
 dd.DefaultSecurityConfig() // Basic (default in all presets)
 dd.SecurityConfigForLevel(dd.SecurityLevelStandard) // Full
-//   (DefaultSecureConfig() is deprecated: it returns the same full filter)
-dd.HealthcareConfig()      // HIPAA
-dd.FinancialConfig()       // PCI-DSS
-dd.GovernmentConfig()      // Government
+dd.HealthcareConfig()      // Full + PHI
+dd.FinancialConfig()       // Full + financial
+dd.GovernmentConfig()      // Full + identity
 
 // Level-based selection
 dd.SecurityConfigForLevel(level SecurityLevel) *SecurityConfig
 // Levels: SecurityLevelDevelopment, Basic, Standard, Strict, Paranoid
 
 // Sensitive data filters
-filter := dd.NewSensitiveDataFilter()          // Basic patterns
+filter := dd.NewSensitiveDataFilter()          // Full: all 69 built-in patterns
 filter := dd.NewEmptySensitiveDataFilter()     // No patterns
 filter, err := dd.NewCustomSensitiveDataFilter(patterns ...string)
 

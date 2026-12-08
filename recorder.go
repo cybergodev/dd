@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cybergodev/dd/internal"
 )
 
 // LogEntry represents a captured log entry for testing purposes.
@@ -22,7 +24,7 @@ type LogEntry struct {
 }
 
 // LoggerRecorder captures log entries for testing.
-// It implements io.Writer and can be used as a logger output.
+// Writer() supplies an io.Writer for use as a logger output.
 // Thread-safe for concurrent use.
 type LoggerRecorder struct {
 	mu      sync.Mutex
@@ -33,11 +35,11 @@ type LoggerRecorder struct {
 // Pre-compiled regex patterns for text log entry parsing.
 // Compiled once at package init to avoid recompilation on every parse call.
 //
-// LIMITATION: These patterns assume the default time format (ISO 8601) and
-// default level strings (DEBUG/INFO/WARN/ERROR/FATAL). If you customize
-// TimeFormat or JSONFieldNames in the logger config, the text-mode parsing
-// may silently fail to extract level/timestamp. For custom formats, use
-// JSON format (FormatJSON) which parses reliably via encoding/json.
+// LIMITATION: These patterns assume the default time format (ISO 8601)
+// and default level strings (DEBUG/INFO/WARN/ERROR/FATAL).
+// If you customize TimeFormat or JSONFieldNames in the logger config,
+// the text-mode parsing may silently fail to extract level/timestamp.
+// For custom formats, use JSON format (FormatJSON) which parses reliably via encoding/json.
 var (
 	// levelRegex extracts log level from format "[TIMESTAMP  LEVEL]"
 	levelRegex = regexp.MustCompile(`\[\d{4}-\d{2}-\d{2}T[^\]]*?\s+(\w+)\]`)
@@ -50,7 +52,7 @@ var (
 )
 
 // NewLoggerRecorder creates a new LoggerRecorder.
-// The format parameter specifies the expected log format for parsing.
+// It parses entries as FormatText by default; use SetFormat to match the logger's format.
 //
 // Example:
 //
@@ -70,12 +72,18 @@ func NewLoggerRecorder() *LoggerRecorder {
 // Writer returns an io.Writer for use with logger configuration.
 // The writer captures all log output for later inspection.
 func (r *LoggerRecorder) Writer() io.Writer {
+	if r == nil {
+		return nil
+	}
 	return &recorderWriter{recorder: r}
 }
 
 // SetFormat sets the expected log format for parsing.
 // This should match the format configured in the logger.
 func (r *LoggerRecorder) SetFormat(format LogFormat) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.format = format
@@ -86,7 +94,8 @@ type recorderWriter struct {
 	recorder *LoggerRecorder
 }
 
-// Write implements io.Writer. Each write is parsed as a complete log entry.
+// Write implements io.Writer. Each write is parsed as a complete log entry;
+// parsing never fails the write, so the error return is always nil.
 func (w *recorderWriter) Write(p []byte) (n int, err error) {
 	w.recorder.write(p)
 	return len(p), nil
@@ -194,16 +203,16 @@ func parseKeyValueFields(s string) []Field {
 		if eq := strings.IndexByte(part, '='); eq > 0 {
 			key := part[:eq]
 			value := unquoteFieldValue(part[eq+1:])
-			fields = append(fields, Field{Key: key, Value: value})
+			fields = append(fields, internal.NewAnyField(key, value))
 		}
 	}
 	return fields
 }
 
 // splitFields splits by space but handles quoted values.
-// Escaped quotes (\", as emitted by the text formatter's quoting) do not
-// toggle the quote state — without this, a value like `x "y" z` swallowed the
-// following field's token, silently dropping that field from the parsed entry.
+// Escaped quotes (\", as emitted by the text formatter's quoting) do not toggle the quote state —
+// without this, a value like `x "y" z` swallowed the following field's token,
+// silently dropping that field from the parsed entry.
 func splitFields(s string) []string {
 	var result []string
 	inQuote := false
@@ -212,9 +221,8 @@ func splitFields(s string) []string {
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
 		case '\\':
-			// Escaped character inside a quoted value: the next byte belongs
-			// to the value (the formatter escapes '"' and '\') and must not
-			// affect quote state or splitting.
+			// Escaped character inside a quoted value:
+			// the next byte belongs to the value (the formatter escapes '"' and '\') and must not affect quote state or splitting.
 			if inQuote && i+1 < len(s) {
 				i++
 			}
@@ -235,12 +243,11 @@ func splitFields(s string) []string {
 	return result
 }
 
-// unquoteFieldValue reverses the formatter's quoting of values containing
-// spaces/quotes/backslashes: strips the surrounding quotes and unescapes \"
-// and \\, so GetFieldValue returns the value the caller logged rather than a
-// formatter artifact. Control-character escapes (\n, \xNN) are left as
-// visible text, mirroring how message sanitization is displayed. Values that
-// were never quoted are returned as-is.
+// unquoteFieldValue reverses the formatter's quoting of values with spaces/quotes/backslashes:
+// strips the surrounding quotes and unescapes \" and \\,
+// so GetFieldValue returns the value the caller logged rather than a formatter artifact.
+// Control-character escapes (\n, \xNN) are left as visible text,
+// mirroring how message sanitization is displayed. Values that were never quoted are returned as-is.
 func unquoteFieldValue(v string) string {
 	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
 		return v
@@ -292,7 +299,7 @@ func extractFieldsFromJSON(data map[string]any) []Field {
 	// flatten that object instead of recording it as a single field.
 	if nested, ok := data["fields"].(map[string]any); ok {
 		for k, v := range nested {
-			fields = append(fields, Field{Key: k, Value: v})
+			fields = append(fields, internal.NewAnyField(k, v))
 		}
 		return fields
 	}
@@ -301,15 +308,14 @@ func extractFieldsFromJSON(data map[string]any) []Field {
 		if reserved[k] {
 			continue
 		}
-		fields = append(fields, Field{Key: k, Value: v})
+		fields = append(fields, internal.NewAnyField(k, v))
 	}
 	return fields
 }
 
 // NewLogger creates a new Logger configured to write to this recorder.
-// This is a convenience method for quickly creating a test logger.
-// Returns ErrMultipleConfigs when more than one config is provided (matching
-// dd.New), or an error if logger creation fails.
+// Returns ErrMultipleConfigs when more than one config is provided (matching dd.New),
+// or an error if logger creation fails.
 //
 // Example:
 //
@@ -333,12 +339,13 @@ func (r *LoggerRecorder) NewLogger(cfg ...Config) (*Logger, error) {
 	return c.build()
 }
 
-// Entries returns all captured log entries.
-// Returns a copy to prevent modification of internal state: the entry structs
-// AND their Fields slices are duplicated — a plain struct copy would still
-// share each entry's Fields backing array, letting callers mutate the
-// recorder's internal entries through it.
+// Entries returns copies of all captured log entries;
+// the entry structs AND their Fields slices are duplicated,
+// so callers cannot mutate the recorder's internal entries through them.
 func (r *LoggerRecorder) Entries() []LogEntry {
+	if r == nil {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -354,6 +361,9 @@ func (r *LoggerRecorder) Entries() []LogEntry {
 
 // Count returns the number of captured log entries.
 func (r *LoggerRecorder) Count() int {
+	if r == nil {
+		return 0
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.entries)
@@ -361,6 +371,9 @@ func (r *LoggerRecorder) Count() int {
 
 // Clear removes all captured log entries.
 func (r *LoggerRecorder) Clear() {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.entries = make([]LogEntry, 0)
@@ -368,15 +381,21 @@ func (r *LoggerRecorder) Clear() {
 
 // HasEntries returns true if at least one entry has been captured.
 func (r *LoggerRecorder) HasEntries() bool {
+	if r == nil {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.entries) > 0
 }
 
 // LastEntry returns the most recent log entry, or nil if no entries exist.
-// The returned entry (including its Fields slice) is a copy; mutating it does
-// not affect the recorder's internal state.
+// The returned entry (including its Fields slice) is a copy;
+// mutating it does not affect the recorder's internal state.
 func (r *LoggerRecorder) LastEntry() *LogEntry {
+	if r == nil {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -391,13 +410,20 @@ func (r *LoggerRecorder) LastEntry() *LogEntry {
 }
 
 // EntriesAtLevel returns all entries at the specified log level.
+// Like Entries, the entry structs and their Fields slices are copies.
 func (r *LoggerRecorder) EntriesAtLevel(level LogLevel) []LogEntry {
+	if r == nil {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	var result []LogEntry
 	for _, entry := range r.entries {
 		if entry.Level == level {
+			if entry.Fields != nil {
+				entry.Fields = append([]Field(nil), entry.Fields...)
+			}
 			result = append(result, entry)
 		}
 	}
@@ -406,6 +432,9 @@ func (r *LoggerRecorder) EntriesAtLevel(level LogLevel) []LogEntry {
 
 // ContainsMessage returns true if any entry contains the specified message.
 func (r *LoggerRecorder) ContainsMessage(msg string) bool {
+	if r == nil {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -420,6 +449,9 @@ func (r *LoggerRecorder) ContainsMessage(msg string) bool {
 
 // ContainsField returns true if any entry contains a field with the specified key.
 func (r *LoggerRecorder) ContainsField(key string) bool {
+	if r == nil {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -436,13 +468,16 @@ func (r *LoggerRecorder) ContainsField(key string) bool {
 // GetFieldValue returns the value of the first field with the specified key,
 // or nil if no such field exists.
 func (r *LoggerRecorder) GetFieldValue(key string) any {
+	if r == nil {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	for _, entry := range r.entries {
 		for _, field := range entry.Fields {
 			if field.Key == key {
-				return field.Value
+				return field.Get()
 			}
 		}
 	}

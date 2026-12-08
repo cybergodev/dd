@@ -36,6 +36,9 @@ type OutputTarget struct {
 	Type OutputType
 
 	// File output settings (OutputFile only).
+	// Rotation is checked before each write: keep MaxSizeMB above the largest
+	// expected single log line, since an oversized line lands whole in the
+	// fresh file, which then exceeds the threshold.
 	Path       string
 	MaxSizeMB  int
 	MaxBackups int
@@ -78,11 +81,10 @@ func CustomOutput(w io.Writer) OutputTarget {
 // Config provides a struct-based configuration API for creating loggers.
 // Direct field modification with IDE autocomplete support.
 //
-// Zero-value contract: the zero Config (Config{}) is valid but is NOT
-// equivalent to DefaultConfig — it logs at LevelDebug with IncludeTime,
-// IncludeLevel, and DynamicCaller disabled. Always start from DefaultConfig()
-// or one of the presets (DevelopmentConfig, JSONConfig, ProductionConfig)
-// and modify fields from there.
+// Zero-value contract: the zero Config (Config{}) is valid but is NOT equivalent to DefaultConfig —
+// it logs at LevelDebug with IncludeTime, IncludeLevel, and DynamicCaller disabled.
+// Always start from DefaultConfig() or one of the presets —
+// DevelopmentConfig, JSONConfig, ProductionConfig — and modify fields from there.
 //
 // Example:
 //
@@ -98,6 +100,11 @@ type Config struct {
 	Format LogFormat
 
 	// Time settings
+	// TimeFormat renders timestamps when IncludeTime is set.
+	// The presets use second-precision layouts (RFC3339): JSONL consumers
+	// that order by timestamp see second granularity by default.
+	// For sub-second ordering set a fractional layout such as time.RFC3339Nano
+	// (fractional layouts bypass the per-second timestamp cache and format per entry).
 	TimeFormat   string
 	IncludeTime  bool
 	IncludeLevel bool
@@ -124,11 +131,10 @@ type Config struct {
 	FatalHandler      FatalHandler
 	WriteErrorHandler WriteErrorHandler
 
-	// Dynamic level resolution. When set, the resolver determines the
-	// effective log level for every log entry and every IsLevelEnabled
-	// check, overriding Level. The zero value (nil) disables dynamic
-	// resolution. Can be replaced after construction with
-	// Logger.SetLevelResolver.
+	// Dynamic level resolution. When set,
+	// the resolver determines the effective log level for every entry and IsLevelEnabled check,
+	// overriding Level. The zero value (nil) disables dynamic resolution.
+	// Can be replaced after construction with Logger.SetLevelResolver.
 	LevelResolver LevelResolver
 
 	// Extensibility
@@ -167,7 +173,7 @@ func DefaultConfig() Config {
 
 // DevelopmentConfig creates a Config with development-friendly settings.
 // Enables DEBUG level and dynamic caller detection.
-// Note: Security filtering is enabled by default even in development mode
+// Security filtering is enabled by default even in development mode,
 // to catch accidental logging of sensitive data early in the development cycle.
 //
 // Example:
@@ -190,8 +196,14 @@ func DevelopmentConfig() Config {
 }
 
 // JSONConfig creates a Config with JSON output settings.
-// Note: Security filtering is enabled by default to prevent sensitive data
-// from being logged in JSON format which is often shipped to external systems.
+// Each entry is one compact JSON object per line (JSON Lines), safe for
+// line-oriented consumers. Security filtering is enabled by default,
+// to prevent sensitive data from being logged in JSON format,
+// which is often shipped to external systems.
+// Timestamps use second-precision RFC3339;
+// set cfg.TimeFormat = time.RFC3339Nano for sub-second ordering.
+// Do not enable cfg.JSON.PrettyPrint for file targets: pretty entries span
+// multiple lines and are not valid JSON Lines.
 //
 // Example:
 //
@@ -213,12 +225,12 @@ func JSONConfig() Config {
 	}
 }
 
-// ProductionConfig creates a Config with production-ready settings:
-// Info level, JSON output, RFC3339 timestamps, and dynamic caller detection.
-// Security filtering is enabled by default so accidental sensitive-data
-// logging is caught before records are shipped to aggregation systems.
-// Combine with Targets (e.g. FileOutput) and optionally Audit for
-// security-event monitoring.
+// ProductionConfig creates a Config for production use:
+// Info level, JSON output (one compact JSON object per line, JSON Lines),
+// second-precision RFC3339 timestamps, and dynamic caller detection.
+// Security filtering is enabled by default,
+// so accidental sensitive-data logging is caught before records are shipped to aggregation systems.
+// Combine with Targets (e.g. FileOutput) and optionally Audit for security-event monitoring.
 //
 // Example:
 //
@@ -249,10 +261,8 @@ func ProductionConfig() Config {
 //   - Shared values: FatalHandler, WriteErrorHandler, LevelResolver (function values)
 //   - ContextExtractors slice is copied but extractor instances are shared
 //
-// MAINTENANCE: When adding new pointer/slice/map fields to Config, you MUST
-// add corresponding deep-copy logic in this method. Forgetting to do so will
-// cause subtle shared-mutation bugs. Search for "Clone" in this file to find
-// the switch-like copy blocks.
+// MAINTENANCE: any new pointer/slice/map field on Config MUST be deep-copied here,
+// otherwise Clone shares mutable state and causes subtle shared-mutation bugs.
 //
 // Example:
 //
@@ -367,32 +377,30 @@ func DefaultJSONOptions() *JSONOptions {
 type SamplingConfig struct {
 	// Enabled controls whether sampling is active.
 	Enabled bool
-	// Initial is the number of messages that are always logged before sampling begins.
-	// This ensures visibility of initial burst traffic.
+	// Initial is the number of messages that are always logged before sampling begins,
+	// ensuring visibility of initial burst traffic.
 	Initial int
 	// Thereafter is the sampling rate after Initial messages.
 	// A value of 10 means log 1 out of every 10 messages.
 	Thereafter int
-	// Tick is the time interval after which counters are reset.
-	// This allows sampling to restart periodically for burst handling.
+	// Tick is the time interval after which counters are reset,
+	// letting sampling restart periodically for burst handling.
 	Tick time.Duration
 }
 
-// DefaultSamplingConfig returns a SamplingConfig with sensible defaults:
-// Initial=100, Thereafter=100, Tick=1s. Counters reset every second, so the
-// Initial allowance refreshes per second: traffic below 100 messages/second
-// is never sampled, and only burst traffic beyond it is reduced to 1 in 100 —
-// matching the per-second budget model of DefaultRateLimitConfig. Set Tick=0
-// for process-lifetime counters (the first 100 messages ever, then 1 in 100
-// forever). The returned config has Enabled=true, so assigning it to
-// Config.Sampling activates sampling — set Enabled=false on the returned
-// value to use it as an inert template.
+// DefaultSamplingConfig returns a SamplingConfig with Initial=100, Thereafter=100, Tick=1s.
+// Counters reset every second: traffic below 100 messages/second is never sampled,
+// and only burst traffic beyond it is reduced to 1 in 100,
+// matching the per-second budget model of DefaultRateLimitConfig.
+// Set Tick=0 for process-lifetime counters (the first 100 messages ever, then 1 in 100 forever).
+// The returned config has Enabled=true, so assigning it to Config.Sampling activates sampling —
+// set Enabled=false on the returned value to use it as an inert template.
 //
 // Example:
 //
 //	cfg := dd.DefaultConfig()
 //	sampling := dd.DefaultSamplingConfig()
-//	sampling.Initial = 10 // per second: log first 10, then 1 in 10
+//	sampling.Initial = 10 // per second: log first 10, then 1 in 100 (default Thereafter)
 //	cfg.Sampling = &sampling
 //	logger, _ := dd.New(cfg)
 func DefaultSamplingConfig() SamplingConfig {

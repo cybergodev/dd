@@ -1,8 +1,7 @@
-// Package dd provides a high-performance, thread-safe logging library for Go.
+// Package dd provides a thread-safe structured logging library for Go,
+// designed for production workloads.
 //
-// dd (short for "data-driven" or "distributed debugger") is designed for production
-// workloads with a focus on performance, security, and structured logging. It provides
-// multiple output formats, sensitive data filtering, and seamless context integration.
+// Core capabilities: multiple output formats, sensitive data filtering, and context integration.
 //
 // # Features
 //
@@ -72,9 +71,9 @@
 //	// Production preset (Info level, JSON, RFC3339)
 //	logger, _ := dd.New(dd.ProductionConfig())
 //
-// Config presets are templates: always copy-assign and modify fields rather
-// than relying on the zero Config (Config{} is valid but NOT equivalent to
-// DefaultConfig — see the Config documentation for the zero-value contract).
+// Config presets are templates: copy-assign one and modify its fields;
+// do not rely on the zero Config (Config{} is valid but NOT equivalent to DefaultConfig —
+// see the Config documentation for the zero-value contract).
 //
 // # Structured Logging
 //
@@ -95,10 +94,10 @@
 //
 // # Context Integration
 //
-// dd.WithTraceID/dd.WithSpanID/dd.WithRequestID store tracing values in a
-// context.Context, and dd.GetTraceID/dd.GetSpanID/dd.GetRequestID read them
-// back. Log methods do not accept a context, so these values are NOT picked
-// up automatically — pass them as fields at the call site:
+// dd.WithTraceID/dd.WithSpanID/dd.WithRequestID store tracing values in a context.Context,
+// and dd.GetTraceID/dd.GetSpanID/dd.GetRequestID read them back.
+// Log methods do not accept a context, so these values are NOT picked up automatically —
+// pass them as fields at the call site:
 //
 //	ctx := dd.WithTraceID(context.Background(), "trace-123")
 //	logger.InfoWith("Processing request",
@@ -106,9 +105,9 @@
 //	    dd.String("user", "alice"),
 //	)
 //
-// ContextExtractors in the Config run for every log entry, but they receive
-// context.Background() (there is no request context to hand them). Use them
-// for process-global enrichment only — hostname, service name, environment:
+// ContextExtractors in the Config run for every log entry,
+// but they receive context.Background() (there is no request context to hand them).
+// Use them for process-global enrichment only — hostname, service name, environment:
 //
 //	cfg := dd.DefaultConfig()
 //	cfg.ContextExtractors = []dd.ContextExtractor{
@@ -187,14 +186,15 @@
 //
 // # Two API Layers
 //
-// dd exposes a two-layer API: package-level functions (dd.Info, dd.Close, ...)
-// that operate on a process-wide default logger, and instance methods on
-// *Logger created via New(Config). The package layer mirrors the instance
-// layer for logging, level checks, and lifecycle (Flush, Close, Shutdown);
-// runtime configuration beyond that (SetSecurityConfig, AddHook,
-// SetLevelResolver, ...) is intentionally NOT mirrored — reach it through
-// dd.Default().SetSecurityConfig(...) so the package-level surface stays
-// stable.
+// dd exposes a two-layer API:
+// package-level functions (dd.Info, dd.Close, ...) that operate on a process-wide default logger,
+// and instance methods on *Logger created via New(Config).
+// The package layer mirrors the instance layer for logging, level checks,
+// entry chaining (WithField/WithFields), writer management (AddWriter/RemoveWriter/WriterCount),
+// sampling (SetSampling/GetSampling), and lifecycle (Flush, Close, Shutdown);
+// runtime configuration beyond that (SetSecurityConfig, AddHook, SetLevelResolver, ...)
+// is intentionally NOT mirrored —
+// reach it through dd.Default().SetSecurityConfig(...) so the package-level surface stays stable.
 //
 // Rule of thumb:
 //   - Libraries, tests, and multi-logger apps: use New(Config) and inject
@@ -235,7 +235,6 @@ import (
 // ============================================================================
 
 // CoreLogger defines the core logging interface with basic logging methods.
-// This is the primary interface for basic logging operations.
 // Use this interface for dependency injection when you only need logging methods.
 type CoreLogger interface {
 	// Core logging methods - Debug level
@@ -430,5 +429,5 @@ type LogProvider interface {
 	WaitForFilterGoroutines(timeout time.Duration) bool
 }
 
-// Note: Compile-time interface verification is done in logger.go
+// Compile-time interface verification is done in logger.go.
 // The concrete Logger struct implements all these interfaces.

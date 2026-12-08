@@ -14,8 +14,8 @@ import (
 // 3. Field inspection (JSON format for reliable parsing)
 // 4. Dependency injection via CoreLogger (swap in a recorder-backed logger)
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Testing with LoggerRecorder ===")
 
@@ -35,7 +35,7 @@ func section1BasicCapture() {
 	// Create recorder and logger
 	recorder := dd.NewLoggerRecorder()
 	logger, _ := recorder.NewLogger()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Generate log entries
 	logger.Info("user logged in")
@@ -70,7 +70,7 @@ func section2LevelFiltering() {
 
 	recorder := dd.NewLoggerRecorder()
 	logger, _ := recorder.NewLogger()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Log at different levels
 	logger.Debug("debug msg")
@@ -101,7 +101,7 @@ func section3FieldInspection() {
 	recorder := dd.NewLoggerRecorder()
 	recorder.SetFormat(dd.FormatJSON) // must match the logger's format for parsing
 	logger, _ := recorder.NewLogger(dd.JSONConfig())
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Log structured data
 	logger.InfoWith("HTTP request",
@@ -122,7 +122,7 @@ func section3FieldInspection() {
 	// Walk all parsed fields of the last entry
 	if last := recorder.LastEntry(); last != nil {
 		for _, f := range last.Fields {
-			fmt.Printf("  field %s=%v\n", f.Key, f.Value)
+			fmt.Printf("  field %s=%v\n", f.Key, f.Get())
 		}
 	}
 
@@ -146,8 +146,8 @@ func (s *orderService) Checkout(orderID string) {
 	)
 }
 
-// Section 4: Dependency injection — the service logs through the CoreLogger
-// interface; the test substitutes a recorder-backed logger for the real one.
+// Section 4: Dependency injection — the service logs through the CoreLogger interface;
+// the test substitutes a recorder-backed logger for the real one.
 func section4DependencyInjection() {
 	fmt.Println("4. Dependency Injection (CoreLogger)")
 	fmt.Println("--------------------------------------")
@@ -159,7 +159,7 @@ func section4DependencyInjection() {
 		fmt.Printf("  Failed to create test logger: %v\n", err)
 		return
 	}
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Run the service under test with the recorder in place of a real logger
 	service := newOrderService(logger)

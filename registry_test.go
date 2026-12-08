@@ -1,14 +1,17 @@
 package dd
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
 // ============================================================================
-// HOOK REGISTRY TESTS (merged from hooks_test.go)
+// HOOK REGISTRY TESTS
 // ============================================================================
 
 func TestNewHookRegistry(t *testing.T) {
@@ -217,24 +220,6 @@ func TestHookRegistry_Clear(t *testing.T) {
 	}
 }
 
-func TestHookRegistry_ClearFor(t *testing.T) {
-	registry := NewHookRegistry()
-	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
-		return nil
-	})
-	registry.Add(HookAfterLog, func(ctx context.Context, hc *HookContext) error {
-		return nil
-	})
-
-	registry.ClearFor(HookBeforeLog)
-	if registry.count() != 1 {
-		t.Errorf("expected 1 hook after ClearFor, got %d", registry.count())
-	}
-	if registry.countFor(HookBeforeLog) != 0 {
-		t.Errorf("expected 0 BeforeLog hooks, got %d", registry.countFor(HookBeforeLog))
-	}
-}
-
 func TestHookEvent_String(t *testing.T) {
 	assertEnumStringer(t, "HookEvent", []stringerCase[HookEvent]{
 		{HookBeforeLog, "BeforeLog"},
@@ -326,6 +311,7 @@ func TestHookRegistry_NilContext(t *testing.T) {
 	})
 
 	hookCtx := &HookContext{Event: HookBeforeLog}
+	//nolint:staticcheck // SA1012: deliberately nil, pinning Trigger's nil-context tolerance
 	err := registry.Trigger(nil, HookBeforeLog, hookCtx)
 
 	// The hook should be called even with nil context (hooks handle nil context)
@@ -456,7 +442,7 @@ func TestExtractorRegistry_Extract(t *testing.T) {
 		if len(fields) != 1 {
 			t.Fatalf("expected 1 field, got %d", len(fields))
 		}
-		if fields[0].Key != "key1" || fields[0].Value != "value1" {
+		if fields[0].Key != "key1" || fields[0].Get() != "value1" {
 			t.Errorf("unexpected field: %v", fields[0])
 		}
 	})
@@ -504,6 +490,7 @@ func TestExtractorRegistry_Extract(t *testing.T) {
 			return []Field{String("key1", "value1")}
 		})
 
+		//nolint:staticcheck // SA1012: deliberately nil, pinning Extract's nil-context safety
 		fields := registry.Extract(nil)
 		if fields != nil {
 			t.Errorf("expected nil fields for nil context with nil-safe extractor, got %v", fields)
@@ -607,7 +594,7 @@ func TestExtractorRegistry_PanicRecovery(t *testing.T) {
 		t.Errorf("expected 1 field from non-panicking extractor, got %d", len(fields))
 	}
 
-	if fields[0].Key != "key1" || fields[0].Value != "value1" {
+	if fields[0].Key != "key1" || fields[0].Get() != "value1" {
 		t.Errorf("unexpected field: %v", fields[0])
 	}
 }
@@ -636,5 +623,172 @@ func TestExtractorRegistry_MultiplePanics(t *testing.T) {
 	// Should still get fields from the working extractor
 	if len(fields) != 1 {
 		t.Errorf("expected 1 field, got %d", len(fields))
+	}
+}
+
+// ============================================================================
+// HOOK CONTEXT / EXTRACTOR INTEGRATION
+// ============================================================================
+
+// TestHookContextOriginalFields pins the hook-context contract: hooks see the
+// UNFILTERED fields in OriginalFields and the post-security-filter fields in
+// Fields.
+func TestHookContextOriginalFields(t *testing.T) {
+	var buf bytes.Buffer
+	var capturedOriginal, capturedFiltered []Field
+
+	cfg := DefaultConfig()
+	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+	cfg.Security = DefaultSecurityConfig()
+	cfg.Hooks = NewHookRegistry()
+	cfg.Hooks.Add(HookBeforeLog, func(ctx context.Context, h *HookContext) error {
+		capturedOriginal = h.OriginalFields
+		capturedFiltered = h.Fields
+		return nil
+	})
+
+	logger, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer func() { _ = logger.Close() }()
+
+	// Log with a field that gets filtered
+	logger.InfoWith("test", String("password", "secret123"), String("name", "john"))
+
+	if len(capturedOriginal) != 2 || len(capturedFiltered) != 2 {
+		t.Fatalf("Expected 2 original/filtered fields, got %d/%d", len(capturedOriginal), len(capturedFiltered))
+	}
+
+	var originalPassword, filteredPassword string
+	for _, f := range capturedOriginal {
+		if f.Key == "password" {
+			originalPassword = fmt.Sprintf("%v", f.Get())
+		}
+	}
+	for _, f := range capturedFiltered {
+		if f.Key == "password" {
+			filteredPassword = fmt.Sprintf("%v", f.Get())
+		}
+	}
+
+	// Original should have the actual value, filtered must be redacted
+	if originalPassword != "secret123" {
+		t.Errorf("Expected original password 'secret123', got '%s'", originalPassword)
+	}
+	if filteredPassword == "secret123" {
+		t.Error("Expected filtered password to be redacted, got original value")
+	}
+}
+
+// TestContextExtractor_RegistryIntegration pins the logger-level extractor
+// integration: storage/retrieval and context-based extraction.
+func TestContextExtractor_RegistryIntegration(t *testing.T) {
+	t.Run("extractor is stored and can be extracted", func(t *testing.T) {
+		logger, err := New()
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer func() { _ = logger.Close() }()
+
+		if err := logger.AddContextExtractor(func(ctx context.Context) []Field {
+			return []Field{String("extracted", "value")}
+		}); err != nil {
+			t.Fatalf("AddContextExtractor error: %v", err)
+		}
+
+		extractors := logger.GetContextExtractors()
+		if len(extractors) != 1 {
+			t.Fatalf("Expected 1 extractor, got %d", len(extractors))
+		}
+
+		fields := extractors[0](context.Background())
+		if len(fields) != 1 || fields[0].Key != "extracted" {
+			t.Errorf("Expected extracted field, got %v", fields)
+		}
+	})
+
+	t.Run("registry can extract from context", func(t *testing.T) {
+		registry := newContextExtractorRegistry()
+		registry.Add(func(ctx context.Context) []Field {
+			if traceID := GetTraceID(ctx); traceID != "" {
+				return []Field{String("trace_id", traceID)}
+			}
+			return nil
+		})
+
+		ctx := WithTraceID(context.Background(), "trace-123")
+		fields := registry.Extract(ctx)
+
+		if len(fields) != 1 {
+			t.Fatalf("Expected 1 field, got %d", len(fields))
+		}
+		if fields[0].Key != "trace_id" || fields[0].Get() != "trace-123" {
+			t.Errorf("Expected trace_id=trace-123, got %v", fields)
+		}
+	})
+
+	t.Run("multiple extractors work together", func(t *testing.T) {
+		registry := newContextExtractorRegistry()
+		registry.Add(func(ctx context.Context) []Field { return []Field{String("first", "1")} })
+		registry.Add(func(ctx context.Context) []Field { return []Field{String("second", "2")} })
+
+		if fields := registry.Extract(context.Background()); len(fields) != 2 {
+			t.Errorf("Expected 2 fields, got %d", len(fields))
+		}
+	})
+}
+
+// TestHookRegistrySetErrorHandler pins the registry-level error handler
+// invocation when a hook fails.
+func TestHookRegistrySetErrorHandler(t *testing.T) {
+	registry := NewHookRegistry()
+
+	var handlerCalled atomic.Int32
+	registry.SetErrorHandler(func(event HookEvent, hookCtx *HookContext, err error) {
+		handlerCalled.Add(1)
+	})
+
+	// Add a hook that always fails
+	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
+		return errors.New("hook error")
+	})
+
+	// Trigger the hook
+	_ = registry.Trigger(context.Background(), HookBeforeLog, &HookContext{}) // no meaningful recovery for a test call
+
+	if handlerCalled.Load() == 0 {
+		t.Error("Error handler should have been called")
+	}
+}
+
+// TestContextExtractorIntegration pins that adding an extractor does not
+// disturb normal logging.
+func TestContextExtractorIntegration(t *testing.T) {
+	var buf bytes.Buffer
+	cfg := DefaultConfig()
+	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+	cfg.Level = LevelInfo
+	cfg.Format = FormatJSON
+	logger, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer func() { _ = logger.Close() }() // best-effort cleanup
+
+	// Add context extractor
+	if err := logger.AddContextExtractor(func(ctx context.Context) []Field {
+		if traceID := ctx.Value("trace_id"); traceID != nil {
+			return []Field{String("trace_id", traceID.(string))}
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("AddContextExtractor error = %v", err)
+	}
+
+	// Logger should still work normally
+	logger.Info("after extractor")
+	if buf.Len() == 0 {
+		t.Error("Logger should still produce output after adding extractor")
 	}
 }

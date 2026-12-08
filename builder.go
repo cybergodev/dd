@@ -38,8 +38,8 @@ func (c Config) build() (*Logger, error) {
 		return nil, err
 	}
 
-	// Build internal config from the shared mapping so that every Config field
-	// is carried over in lock-step with Default()'s fallback path.
+	// Build internal config from the shared mapping.
+	// Every Config field is carried over in lock-step with Default()'s fallback path.
 	loggerConfig := c.toInternalConfig()
 
 	// Collect writers from Targets
@@ -48,13 +48,12 @@ func (c Config) build() (*Logger, error) {
 		for _, t := range c.Targets {
 			w, err := t.resolve()
 			if err != nil {
-				// Close writers already resolved before failing: file targets own
-				// real resources (open file handles, cleanup/compression
-				// goroutines) that would otherwise leak for the lifetime of the
-				// process — and a failed New() is exactly the kind of error a
-				// config-driven caller retries in a loop. Best-effort:
-				// teardown cannot act on individual close errors. Mirrors the
-				// AddWriter-failure cleanup in newFromInternalConfig.
+				// Close writers already resolved before failing:
+				// file targets own real resources (open file handles,
+				// cleanup/compression goroutines) that would otherwise leak for the lifetime of the process —
+				// and a failed New() is exactly the kind of error a config-driven caller retries in a loop.
+				// Best-effort: teardown cannot act on individual close errors.
+				// Mirrors the AddWriter-failure cleanup in newFromInternalConfig.
 				for _, resolved := range writers {
 					_ = closeWriter(resolved) // best-effort cleanup
 				}
@@ -76,20 +75,27 @@ func (c Config) build() (*Logger, error) {
 	return newFromInternalConfig(loggerConfig)
 }
 
-// toInternalConfig maps the public Config onto the internalConfig struct used by
-// newFromInternalConfig. It performs only the non-failing field copy and JSON
-// option normalization; validation and writer resolution stay in build().
+// toInternalConfig maps the public Config onto the internalConfig struct for newFromInternalConfig.
+// It performs only the non-failing field copy and JSON option normalization;
+// validation and writer resolution stay in build().
 //
-// Centralizing this mapping in one place ensures Default()'s fallback logger is
-// built from exactly the same field set as the normal path, so a newly added
-// internalConfig field can never be silently dropped by one path and not the
-// other. Callers that need a specific writer set (e.g. the stderr fallback)
+// Centralizing this mapping in one place keeps the field sets identical:
+// Default()'s fallback logger is built through the same copy as the normal path,
+// so a newly added internalConfig field can never be silently dropped by one path and not the other.
+// Callers that need a specific writer set (e.g. the stderr fallback)
 // override .writers after calling this.
 func (c Config) toInternalConfig() *internalConfig {
+	timeFormat := c.TimeFormat
+	if c.IncludeTime && timeFormat == "" {
+		// time.Format("") yields an empty string,
+		// so IncludeTime with no TimeFormat would silently emit a blank timestamp (plus separator);
+		// default it instead. The zero Config is unaffected (IncludeTime false there).
+		timeFormat = DefaultTimeFormat
+	}
 	ic := &internalConfig{
 		level:             c.Level,
 		format:            c.Format,
-		timeFormat:        c.TimeFormat,
+		timeFormat:        timeFormat,
 		includeTime:       c.IncludeTime,
 		includeLevel:      c.IncludeLevel,
 		fullPath:          c.FullPath,
@@ -136,7 +142,7 @@ func (t OutputTarget) resolve() (io.Writer, error) {
 		}
 		return t.Writer, nil
 	default:
-		return nil, fmt.Errorf("unknown output type: %d", t.Type)
+		return nil, fmt.Errorf("%w: unknown output type: %d", ErrConfigValidation, t.Type)
 	}
 }
 
@@ -170,8 +176,16 @@ func (c Config) Validate() error {
 
 	// Validate Targets
 	for _, t := range c.Targets {
+		// Unknown types must fail here, not only in New():
+		// Validate promises to catch configuration errors early,
+		// before New() has opened any output resources.
+		if t.Type != OutputConsole && t.Type != OutputFile && t.Type != OutputCustom {
+			return fmt.Errorf("%w: unknown output type %d (valid: %d=Console, %d=File, %d=Custom)",
+				ErrConfigValidation, t.Type, OutputConsole, OutputFile, OutputCustom)
+		}
 		if t.Type == OutputCustom && t.Writer == nil {
-			return fmt.Errorf("OutputTarget with OutputCustom type has nil Writer")
+			// Wrapped with the sentinel so Validate and resolve() report the same matchable error for this misuse.
+			return fmt.Errorf("OutputTarget with OutputCustom type: %w", ErrNilWriter)
 		}
 		if t.Type == OutputFile && t.Path == "" {
 			return fmt.Errorf("OutputTarget with OutputFile type: %w", ErrEmptyFilePath)

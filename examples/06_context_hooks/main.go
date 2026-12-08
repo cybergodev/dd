@@ -19,8 +19,8 @@ import (
 // 4. Hook system: BeforeLog/AfterLog, error handling, entry suppression
 // 5. OnRotate hook (fired by actual file rotation)
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Context & Hooks ===")
 
@@ -64,7 +64,7 @@ func section2ContextLogging() {
 	fmt.Println("-----------------------------------------------")
 
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Create context with trace info
 	ctx := dd.WithTraceID(context.Background(), "trace-123")
@@ -108,10 +108,11 @@ func extractTraceFields(ctx context.Context) []dd.Field {
 
 // Section 3: Context extractor pattern
 //
-// IMPORTANT: Context extractors registered via Config are called with
-// context.Background() since logging methods do not accept a context parameter.
-// Use extractors for GLOBAL/static data (hostname, PID, deployment info).
-// For REQUEST-SCOPED data, use the WithFields pattern shown in sections 2 & 6.
+// IMPORTANT:
+// Context extractors registered via Config are called with context.Background(),
+// since logging methods do not accept a context parameter.
+// Use extractors for GLOBAL/static data (hostname, PID, deployment info). For REQUEST-SCOPED data,
+// use the WithFields pattern shown in sections 2 & 6.
 func section3CustomExtractors() {
 	fmt.Println("3. Context Extractors (Global Fields)")
 	fmt.Println("--------------------------------------")
@@ -134,16 +135,16 @@ func section3CustomExtractors() {
 	cfg := dd.DefaultConfig()
 	cfg.ContextExtractors = []dd.ContextExtractor{hostnameExtractor, deployExtractor}
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Every log entry automatically includes hostname, service, and env
 	logger.InfoWith("Request processed",
 		dd.String("action", "data_access"),
 	)
 
-	// Extractors can also be added at runtime (the registry is cloned, so
-	// this is safe concurrent with logging)
-	logger.AddContextExtractor(func(ctx context.Context) []dd.Field {
+	// Extractors can also be added at runtime (the registry is cloned,
+	// so this is safe concurrent with logging)
+	_ = logger.AddContextExtractor(func(ctx context.Context) []dd.Field { // no meaningful recovery for a test call
 		return []dd.Field{dd.Int("pid", os.Getpid())}
 	})
 	logger.Info("Runtime-added extractor: pid attached automatically")
@@ -194,6 +195,8 @@ func section4Hooks() {
 				return nil
 			},
 		},
+		// HookOnError fires on WRITE errors, not on hook errors (a failing
+		// BeforeLog just aborts the entry) — dormant here; a live demo is 05 §6
 		OnError: []dd.Hook{
 			func(ctx context.Context, hctx *dd.HookContext) error {
 				fmt.Printf("  [OnError] %v\n", hctx.Error)
@@ -205,10 +208,11 @@ func section4Hooks() {
 	cfg := dd.DefaultConfig()
 	cfg.Level = dd.LevelDebug // let Debug entries past the level gate...
 	cfg.Format = dd.FormatJSON
+	cfg.Security = dd.DefaultSecurityConfig() // so the OnFilter hook below can fire
 	cfg.Hooks = hooks
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Log messages trigger hooks
 	logger.Info("This triggers BeforeLog and AfterLog hooks")
@@ -218,10 +222,16 @@ func section4Hooks() {
 	logger.Debug("This entry is DROPPED by the policy BeforeLog hook")
 
 	// Add hooks at runtime
-	logger.AddHook(dd.HookOnFilter, func(ctx context.Context, hctx *dd.HookContext) error {
-		fmt.Printf("  [OnFilter] Data was filtered\n")
+	_ = logger.AddHook(dd.HookOnFilter, func(ctx context.Context, hctx *dd.HookContext) error { // no meaningful recovery for a test call
+		fmt.Printf("  [OnFilter] redacted field: %v\n", hctx.Metadata["field"])
 		return nil
 	})
+
+	// An actual redaction fires HookOnFilter (metadata carries the field name;
+	// never the redacted value)
+	logger.InfoWith("Login attempt",
+		dd.String("password", "hunter2"),
+	)
 
 	fmt.Println()
 }
@@ -243,8 +253,9 @@ func section4Hooks() {
 //	    }
 //	}
 
-// Section 5: OnRotate hook - fired automatically when a FileWriter target
-// exceeds MaxSizeMB (rotation itself is demonstrated in 05_writers).
+// Section 5:
+// OnRotate hook - fired automatically when a FileWriter target exceeds MaxSizeMB;
+// rotation itself is demonstrated in 05_writers.
 func section5RotationHook() {
 	fmt.Println("5. OnRotate Hook (Live Rotation)")
 	fmt.Println("---------------------------------")
@@ -256,10 +267,10 @@ func section5RotationHook() {
 	cfg.Targets = []dd.OutputTarget{fileTarget}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// The hook fires with the rotated file's path in Metadata
-	logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) error {
+	_ = logger.AddHook(dd.HookOnRotate, func(ctx context.Context, hctx *dd.HookContext) error { // no meaningful recovery for a test call
 		fmt.Printf("  [OnRotate] rotated: %v\n", hctx.Metadata["path"])
 		return nil
 	})
@@ -284,7 +295,7 @@ func section6RequestScopedLogging() {
 	cfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/requests.log")}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Simulated HTTP handler with context extraction
 	handler := func(ctx context.Context, path string) {

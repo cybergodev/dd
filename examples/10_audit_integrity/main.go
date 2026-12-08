@@ -18,8 +18,8 @@ import (
 // 4. Integration: automatic audit events on logger redactions (Config.Audit)
 // 5. Signed audit trail: IntegritySigner wired into AuditConfig
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Audit & Integrity ===")
 
@@ -48,7 +48,7 @@ func section1AuditLogging() {
 		fmt.Printf("  Error creating audit logger: %v\n", err)
 		return
 	}
-	defer auditLogger.Close()
+	defer func() { _ = auditLogger.Close() }() // best-effort cleanup
 
 	// Log security events using helper methods
 	auditLogger.LogSensitiveDataRedaction(
@@ -70,6 +70,16 @@ func section1AuditLogging() {
 			"source_ip": "192.168.1.100",
 		},
 	)
+
+	// The Log* helpers fix their own event type and severity; construct an
+	// AuditEvent directly for full control (severity, metadata, pattern).
+	auditLogger.Log(dd.AuditEvent{
+		Type:     dd.AuditEventReDoSAttempt,
+		Severity: dd.AuditSeverityCritical,
+		Message:  "Catastrophic backtracking pattern rejected",
+		Pattern:  `(a+)+$`,
+		Metadata: map[string]any{"source_ip": "10.0.0.5", "input_len": 4096},
+	})
 
 	// Allow async processing
 	time.Sleep(100 * time.Millisecond)
@@ -164,9 +174,9 @@ func section3Verification() {
 	fmt.Println()
 }
 
-// Section 4: Audit integration — attach the audit logger to a regular Logger
-// via Config.Audit. Security events (e.g., sensitive-data redactions) are then
-// recorded automatically whenever the logger filters something.
+// Section 4: Audit integration — attach the audit logger to a regular Logger via Config.Audit.
+// Security events (e.g.,
+// sensitive-data redactions) are then recorded automatically whenever the logger filters something.
 func section4AuditIntegration() {
 	fmt.Println("4. Audit Integration (Config.Audit)")
 	fmt.Println("------------------------------------")
@@ -184,7 +194,7 @@ func section4AuditIntegration() {
 		fmt.Printf("  Error creating logger: %v\n", err)
 		return
 	}
-	defer logger.Close() // also flushes and closes the internal audit logger
+	defer func() { _ = logger.Close() }() // also flushes and closes the internal audit logger (best-effort)
 
 	// This redaction produces a filtered log entry AND an
 	// AuditEventSensitiveDataRedacted audit record
@@ -200,9 +210,9 @@ func section4AuditIntegration() {
 	fmt.Println()
 }
 
-// Section 5: Signed audit trail — wire an IntegritySigner into AuditConfig so
-// every audit line carries an HMAC signature, then verify the trail end-to-end
-// and detect tampering.
+// Section 5: Signed audit trail —
+// wire an IntegritySigner into AuditConfig so every audit line carries an HMAC signature,
+// then verify the trail end-to-end and detect tampering.
 func section5SignedAuditTrail() {
 	fmt.Println("5. Signed Audit Trail (Audit + IntegritySigner)")
 	fmt.Println("-----------------------------------------------")

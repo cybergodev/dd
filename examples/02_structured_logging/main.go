@@ -16,8 +16,8 @@ import (
 // 3. LoggerEntry for contextual logging (all method families)
 // 4. Best practices for production
 //
-// NOTE: constructor errors are ignored (logger, _) for brevity in these
-// examples; see 07_convenience for error-handling patterns.
+// NOTE: constructor errors are ignored (logger, _) for brevity in these examples;
+// see 07_convenience for error-handling patterns.
 func main() {
 	fmt.Println("=== DD Structured Logging ===")
 
@@ -34,7 +34,7 @@ func section1FieldTypes() {
 	fmt.Println("---------------")
 
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Type-safe fields (recommended for performance)
 	logger.InfoWith("All field types:",
@@ -67,7 +67,7 @@ func section2WithFields() {
 	fmt.Println("-------------------------")
 
 	logger, _ := dd.New()
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// Create logger entry with persistent fields
 	userLogger := logger.WithFields(
@@ -113,7 +113,7 @@ func section3BestPractices() {
 	cfg.Targets = []dd.OutputTarget{dd.FileOutput("logs/structured.log")}
 
 	logger, _ := dd.New(cfg)
-	defer logger.Close()
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
 	// ✅ DO: Use consistent field names
 	logger.InfoWith("HTTP request",

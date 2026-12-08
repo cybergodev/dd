@@ -57,22 +57,20 @@ func GetCaller(callerDepth int, fullPath bool) string {
 	return callerForPC(pcs[0], fullPath)
 }
 
-// callerForPC returns the formatted caller string for a single return program
-// counter, resolving file:line through callerCache. On a cache hit it is a single
-// map lookup plus an allocation-free format (line numbers < 100 use smallInts).
+// callerForPC returns the formatted caller string for a single return program counter,
+// resolving file:line through callerCache.
+// On a cache hit it is a single map lookup plus an allocation-free format (line numbers < 100 use smallInts).
 // On a miss it resolves the frame via runtime.CallersFrames and caches the result.
 //
-// Shared by GetCaller and the formatter's caller resolvers so all reuse one
-// cache with identical formatting.
+// Shared by GetCaller and the formatter's caller resolvers so all reuse one cache with identical formatting.
 func callerForPC(pc uintptr, fullPath bool) string {
 	caller, _ := callerForPCLookup(pc, fullPath, false)
 	return caller
 }
 
-// callerForPCValidated is callerForPC that additionally reports whether the
-// frame is acceptable as an entry-captured caller: anything except dd's own
-// entry funnel (see isFunnelSourceFile). The flag rides on the same cache
-// entry, so validation is free on the (hot) cache-hit path.
+// callerForPCValidated is callerForPC that additionally reports whether the frame is acceptable as an entry-captured caller:
+// anything except dd's own entry funnel (see isFunnelSourceFile).
+// The flag rides on the same cache entry, so validation is free on the (hot) cache-hit path.
 func callerForPCValidated(pc uintptr, fullPath bool) (string, bool) {
 	return callerForPCLookup(pc, fullPath, true)
 }
@@ -99,11 +97,11 @@ func callerForPCLookup(pc uintptr, fullPath, validate bool) (string, bool) {
 		return "", validate
 	}
 
-	// Classify the frame: dd's entry funnel or acceptable caller. Used by the
-	// entry-caller capture to reject capture-shape violations (a frame from
-	// the funnel itself means the fixed skip landed too shallow); harmless
-	// for plain lookups. Module-internal test and example files are NOT
-	// funnel files, so in-module callers keep the fast path.
+	// Classify the frame: dd's entry funnel or acceptable caller.
+	// Used by the entry-caller capture to reject capture-shape violations,
+	// (a frame from the funnel itself means the fixed skip landed too shallow);
+	// harmless for plain lookups. Module-internal test and example files are NOT funnel files,
+	// so in-module callers keep the fast path.
 	frameIsFunnel := isFunnelSourceFile(frame.File)
 
 	// Get base name for short path version (always cache short path)
@@ -147,8 +145,9 @@ func callerForPCLookup(pc uintptr, fullPath, validate bool) (string, bool) {
 	return formatted, true
 }
 
-// formatCallerDirect formats file and line without using pool.
-// Used for cached results to avoid pool overhead.
+// formatCallerDirect renders the full-path caller form (file:line). It concatenates per call —
+// the pre-formatted cache entry only stores the short base-name form,
+// so FullPath callers pay one allocation per line.
 func formatCallerDirect(file string, line int) string {
 	// Direct string concatenation is faster than builder for short strings
 	return file + ":" + FormatInt(line)

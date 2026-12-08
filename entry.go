@@ -7,11 +7,18 @@ import (
 )
 
 // LoggerEntry represents a logger with pre-set fields.
-// Fields are inherited and merged with additional fields passed to logging methods.
-// LoggerEntry is immutable - each WithFields call returns a new entry.
+// They are merged with additional fields passed to logging methods.
+// LoggerEntry is immutable: each WithFields call returns a new entry.
 type LoggerEntry struct {
 	logger *Logger
 	fields []Field
+	// filteredFields caches security-filtered preset fields,
+	// computed at construction when observationally identical to per-call filtering;
+	// hooks, the audit logger, and field validation keep their per-call timing.
+	// guardSecConfig re-verifies the security-config pointer at log time,
+	// so a SetSecurityConfig swap falls back to per-call filtering. nil disables the fast path.
+	filteredFields []Field
+	guardSecConfig *SecurityConfig
 }
 
 // newLoggerEntry creates a new LoggerEntry with the given logger and fields.
@@ -19,21 +26,42 @@ func newLoggerEntry(logger *Logger, fields []Field) *LoggerEntry {
 	// Copy fields to ensure immutability
 	copiedFields := make([]Field, len(fields))
 	copy(copiedFields, fields)
-	return &LoggerEntry{
+	e := &LoggerEntry{
 		logger: logger,
 		fields: copiedFields,
 	}
+	// Pre-filter preset fields once: filtering is a pure function of (key, value, config),
+	// so the cached result equals per-call processing whenever observable side effects are absent.
+	// Those side effects are per-call: hooks and the audit logger fire redaction events each call;
+	// field validation writes warnings each call. With any present, the fast path stays off.
+	if l := e.logger; l != nil && len(copiedFields) > 0 &&
+		l.loadHooks() == nil && l.auditLogger == nil && l.getFieldValidation() == nil {
+		e.guardSecConfig = l.getSecurityConfig()
+		e.filteredFields = l.processFields(copiedFields)
+	}
+	return e
 }
 
-// maxFieldCount limits the maximum number of fields to prevent CPU exhaustion
-// from O(n*m) linear search in mergeFieldSlicesSmall.
-// This is a reasonable limit for structured logging use cases.
+// presetFieldsFiltered returns the pre-filtered preset fields when pre-filtering is still valid.
+// Valid means the security config pointer is unchanged and there is still no field validation,
+// hooks, or audit logger; any change falls back to per-call processing.
+func (e *LoggerEntry) presetFieldsFiltered(l *Logger) ([]Field, bool) {
+	if e.filteredFields == nil ||
+		e.guardSecConfig != l.getSecurityConfig() ||
+		l.getFieldValidation() != nil ||
+		l.loadHooks() != nil ||
+		l.auditLogger != nil {
+		return nil, false
+	}
+	return e.filteredFields, true
+}
+
+// maxFieldCount caps field counts per merge, preventing CPU exhaustion via O(n*m) linear search.
 const maxFieldCount = 1000
 
-// mergeFieldSlices combines two field slices, with newFields overriding existingFields.
-// This is a shared utility function used by both WithFields and mergeFields.
-// Optimization: Uses linear search for small field counts to avoid map allocation.
-// SECURITY: Enforces maximum field count to prevent CPU exhaustion attacks.
+// mergeFieldSlices combines two field slices, with newFields overriding existingFields;
+// it backs WithFields and mergeFields. Small field counts use linear search to avoid map allocation.
+// SECURITY: enforces maxFieldCount per input slice to prevent CPU exhaustion.
 func mergeFieldSlices(existingFields, newFields []Field) []Field {
 	// Fast path: no existing fields
 	if len(existingFields) == 0 {
@@ -48,8 +76,8 @@ func mergeFieldSlices(existingFields, newFields []Field) []Field {
 	newLen := len(newFields)
 
 	// SECURITY: Enforce maximum field count to prevent CPU exhaustion.
-	// Each input slice is capped at maxFieldCount, which bounds the merged
-	// result at 2×maxFieldCount and the O(n×m) linear-search work accordingly.
+	// Each input slice is capped at maxFieldCount,
+	// which bounds the merged result at 2×maxFieldCount and the O(n×m) linear-search work accordingly.
 	if existingLen > maxFieldCount {
 		existingFields = existingFields[:maxFieldCount]
 		existingLen = maxFieldCount
@@ -60,9 +88,9 @@ func mergeFieldSlices(existingFields, newFields []Field) []Field {
 	}
 
 	// For small field counts, use linear search to avoid map allocation.
-	// Threshold: the linear scan must stay short on both sides, so the small
-	// path is capped at newLen <= 4 AND existingLen <= 8 (the O(n×m) work is
-	// then bounded); anything larger takes the map-based path below.
+	// Threshold: the linear scan must stay short on both sides,
+	// so the small path is capped at newLen <= 4 AND existingLen <= 8 (the O(n×m) work is then bounded);
+	// anything larger takes the map-based path below.
 	if newLen <= 4 && existingLen <= 8 {
 		return mergeFieldSlicesSmall(existingFields, newFields)
 	}
@@ -120,8 +148,7 @@ func mergeFieldSlicesLarge(existingFields, newFields []Field) []Field {
 	return merged
 }
 
-// WithFields returns a new LoggerEntry with additional fields.
-// Fields are merged with existing fields, with new fields overriding existing ones.
+// WithFields returns a new LoggerEntry with additional fields; new fields override existing ones.
 //
 // Example:
 //
@@ -129,6 +156,9 @@ func mergeFieldSlicesLarge(existingFields, newFields []Field) []Field {
 //	entry2 := entry.WithFields(dd.String("version", "1.0"))
 //	entry2.Info("request received") // Contains both service and version fields
 func (e *LoggerEntry) WithFields(fields ...Field) *LoggerEntry {
+	if e == nil {
+		return nil
+	}
 	if len(fields) == 0 {
 		return e
 	}
@@ -141,34 +171,29 @@ func (e *LoggerEntry) WithFields(fields ...Field) *LoggerEntry {
 	return newLoggerEntry(e.logger, mergeFieldSlices(e.fields, fields))
 }
 
-// WithField returns a new LoggerEntry with a single additional field.
-// This is a convenience method equivalent to WithFields with a single field.
+// WithField returns a new LoggerEntry with a single field, equivalent to WithFields with one field.
 //
 // Example:
 //
 //	entry := logger.WithField("request_id", "abc123")
 func (e *LoggerEntry) WithField(key string, value any) *LoggerEntry {
-	return e.WithFields(Field{Key: key, Value: value})
+	return e.WithFields(internal.NewAnyField(key, value))
 }
 
-// mergeFields combines entry fields with method fields.
-// Method fields can override entry fields with the same key.
+// mergeFields combines entry fields with method fields, which override same-key entry fields.
 func (e *LoggerEntry) mergeFields(fields []Field) []Field {
 	return mergeFieldSlices(e.fields, fields)
 }
 
-// entryLogDispatch is the LoggerEntry twin of (*Logger).logDispatch: the
-// single funnel for the entry's non-structured methods (Log, the level
-// wrappers, and the Print family), which must all call it DIRECTLY so the
-// entry-dispatch caller capture keeps its fixed frame shape (see
-// internal.EntryCaller).
+// entryLogDispatch is the LoggerEntry twin of (*Logger).logDispatch:
+// the single funnel for the entry's non-structured methods (Log, level wrappers, Print family),
+// which must call it DIRECTLY,
+// keeping the entry-dispatch caller capture's fixed frame shape (see internal.EntryCaller).
 //
-// The gate below is the authoritative shouldLog, run exactly once per entry
-// log — each call consumes exactly one rate-limit/sampling slot, matching the
-// (*Logger) families. Formatting happens only after the gate passes, so user
-// String()/Error() methods never run for entries the gate rejects (the former
-// logWithLazyMessage closure provided the same guarantee at the cost of one
-// heap-allocated closure per log call).
+// The gate below is the authoritative shouldLog, run exactly once per entry log —
+// each call consumes one rate-limit/sampling slot, matching the (*Logger) families.
+// Formatting happens only after the gate passes,
+// so user String()/Error() methods never run for filtered-out entries.
 func (e *LoggerEntry) entryLogDispatch(level LogLevel, args ...any) {
 	if e == nil || e.logger == nil {
 		return
@@ -183,7 +208,14 @@ func (e *LoggerEntry) entryLogDispatch(level LogLevel, args ...any) {
 	if l.dynamicCaller {
 		caller = internal.EntryCaller(l.formatter.FullPath())
 	}
-	l.logFiltered(level, l.formatter.FormatArgsToString(args...), e.fields, caller, entryCallerDepth)
+	msg := l.formatter.FormatArgsToString(args...)
+	// Preset fields were security-filtered once at construction (when valid);
+	// skip the per-call processFields re-filter.
+	if fields, ok := e.presetFieldsFiltered(l); ok {
+		l.logFilteredPrefiltered(level, msg, fields, caller, entryCallerDepth)
+		return
+	}
+	l.logFiltered(level, msg, e.fields, caller, entryCallerDepth)
 }
 
 // entryLogfDispatch is entryLogDispatch for the formatted-message family.
@@ -202,7 +234,12 @@ func (e *LoggerEntry) entryLogfDispatch(level LogLevel, format string, args ...a
 	if l.dynamicCaller {
 		caller = internal.EntryCaller(l.formatter.FullPath())
 	}
-	l.logFiltered(level, fmt.Sprintf(format, args...), e.fields, caller, entryCallerDepth)
+	msg := fmt.Sprintf(format, args...)
+	if fields, ok := e.presetFieldsFiltered(l); ok {
+		l.logFilteredPrefiltered(level, msg, fields, caller, entryCallerDepth)
+		return
+	}
+	l.logFiltered(level, msg, e.fields, caller, entryCallerDepth)
 }
 
 // entryLogWithDispatch is entryLogDispatch for the structured family.
@@ -221,17 +258,24 @@ func (e *LoggerEntry) entryLogWithDispatch(level LogLevel, msg string, fields ..
 	if l.dynamicCaller {
 		caller = internal.EntryCaller(l.formatter.FullPath())
 	}
+	// No extra fields:
+	// preset fields alone go through the same pre-filtered fast path as arg-family dispatchers.
+	if len(fields) == 0 {
+		if pf, ok := e.presetFieldsFiltered(l); ok {
+			l.logFilteredPrefiltered(level, msg, pf, caller, entryCallerDepth)
+			return
+		}
+	}
 	l.logFiltered(level, msg, e.mergeFields(fields), caller, entryCallerDepth)
 }
 
 // Log logs a message at the specified level with the entry's fields.
-// The arguments are formatted only after the level gate passes (matching
-// (*Logger).Log), so user String()/Error() methods are not invoked when the
-// entry is filtered out.
+// Arguments are formatted only after the level gate passes (matching (*Logger).Log),
+// so user String()/Error() methods are not invoked when the entry is filtered out.
 func (e *LoggerEntry) Log(level LogLevel, args ...any) { e.entryLogDispatch(level, args...) }
 
-// Logf logs a formatted message at the specified level with the entry's fields.
-// Formatting is deferred until the level gate passes (matching (*Logger).Logf),
+// Logf logs a formatted message at the specified level with the entry's fields;
+// formatting is deferred until the level gate passes (matching (*Logger).Logf),
 // so the format string is not evaluated for filtered-out entries.
 func (e *LoggerEntry) Logf(level LogLevel, format string, args ...any) {
 	e.entryLogfDispatch(level, format, args...)
@@ -256,7 +300,8 @@ func (e *LoggerEntry) Warn(args ...any) { e.entryLogDispatch(LevelWarn, args...)
 // Error logs a message at ERROR level with the entry's pre-set fields.
 func (e *LoggerEntry) Error(args ...any) { e.entryLogDispatch(LevelError, args...) }
 
-// Fatal logs a message at FATAL level with the entry's pre-set fields and terminates the program via os.Exit(1).
+// Fatal logs a message at FATAL level with the entry's pre-set fields;
+// it terminates the program via os.Exit(1).
 // WARNING: defer statements will NOT execute.
 func (e *LoggerEntry) Fatal(args ...any) { e.entryLogDispatch(LevelFatal, args...) }
 
@@ -280,7 +325,8 @@ func (e *LoggerEntry) Errorf(format string, args ...any) {
 	e.entryLogfDispatch(LevelError, format, args...)
 }
 
-// Fatalf logs a formatted message at FATAL level with the entry's pre-set fields and terminates the program via os.Exit(1).
+// Fatalf logs a formatted message at FATAL level with the entry's pre-set fields;
+// it terminates the program via os.Exit(1).
 // WARNING: defer statements will NOT execute.
 func (e *LoggerEntry) Fatalf(format string, args ...any) {
 	e.entryLogfDispatch(LevelFatal, format, args...)
@@ -319,11 +365,12 @@ func (e *LoggerEntry) FatalWith(msg string, fields ...Field) {
 // Uses LevelInfo for filtering. Arguments are joined with spaces.
 func (e *LoggerEntry) Print(args ...any) { e.entryLogDispatch(LevelInfo, args...) }
 
-// Println writes to configured writers with caller info and the entry's fields.
-// Uses LevelInfo for filtering. Note: Behaves identically to Print() because Log() already adds a newline.
+// Println writes to configured writers with caller info and the entry's fields,
+// behaving identically to Print() because Log() already adds a newline.
+// Uses LevelInfo for filtering.
 func (e *LoggerEntry) Println(args ...any) { e.entryLogDispatch(LevelInfo, args...) }
 
-// Printf formats according to a format specifier and writes to configured writers
+// Printf formats according to a format specifier and writes to configured writers,
 // with caller info and the entry's fields. Uses LevelInfo for filtering.
 func (e *LoggerEntry) Printf(format string, args ...any) {
 	e.entryLogfDispatch(LevelInfo, format, args...)
@@ -331,8 +378,7 @@ func (e *LoggerEntry) Printf(format string, args ...any) {
 
 // Logger methods for WithFields
 
-// WithFields returns a LoggerEntry with pre-set fields.
-// The fields are inherited by all logging calls on the returned entry.
+// WithFields returns a LoggerEntry with pre-set fields inherited by all logging calls on it.
 //
 // Example:
 //
@@ -343,12 +389,11 @@ func (l *Logger) WithFields(fields ...Field) *LoggerEntry {
 	return newLoggerEntry(l, fields)
 }
 
-// WithField returns a LoggerEntry with a single pre-set field.
-// This is a convenience method equivalent to WithFields with a single field.
+// WithField returns a LoggerEntry with a single field, equivalent to WithFields with one field.
 //
 // Example:
 //
 //	entry := logger.WithField("request_id", "abc123")
 func (l *Logger) WithField(key string, value any) *LoggerEntry {
-	return newLoggerEntry(l, []Field{{Key: key, Value: value}})
+	return newLoggerEntry(l, []Field{internal.NewAnyField(key, value)})
 }

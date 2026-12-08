@@ -28,7 +28,7 @@ func TestFormatFieldValue(t *testing.T) {
 	})
 
 	t.Run("single field", func(t *testing.T) {
-		got := formatFieldsForTest([]Field{{Key: "key", Value: "value"}})
+		got := formatFieldsForTest([]Field{NewStringField("key", "value")})
 		if expected := "msg key=value"; got != expected {
 			t.Errorf("got %q, want %q", got, expected)
 		}
@@ -36,8 +36,8 @@ func TestFormatFieldValue(t *testing.T) {
 
 	t.Run("multiple fields", func(t *testing.T) {
 		got := formatFieldsForTest([]Field{
-			{Key: "service", Value: "api"},
-			{Key: "port", Value: 8080},
+			NewStringField("service", "api"),
+			NewIntField("port", 8080),
 		})
 		if !strings.Contains(got, "service=api") {
 			t.Errorf("Expected 'service=api' in result, got: %s", got)
@@ -49,8 +49,8 @@ func TestFormatFieldValue(t *testing.T) {
 
 	t.Run("empty key is skipped", func(t *testing.T) {
 		got := formatFieldsForTest([]Field{
-			{Key: "", Value: "ignored"},
-			{Key: "valid", Value: "value"},
+			NewStringField("", "ignored"),
+			NewStringField("valid", "value"),
 		})
 		if strings.Contains(got, "ignored") {
 			t.Errorf("Empty key field should be skipped, got: %s", got)
@@ -116,7 +116,7 @@ func TestFormatFieldValue(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fields := []Field{{Key: "test", Value: tt.value}}
+			fields := []Field{NewAnyField("test", tt.value)}
 			result := formatFieldsForTest(fields)
 			if !strings.Contains(result, "test="+tt.contains) {
 				t.Errorf("got %q, should contain %q", result, "test="+tt.contains)
@@ -174,7 +174,7 @@ func TestNeedsQuoting(t *testing.T) {
 
 func TestFormatFieldValue_EdgeCases(t *testing.T) {
 	t.Run("negative integers", func(t *testing.T) {
-		fields := []Field{{Key: "neg", Value: int(-42)}}
+		fields := []Field{NewIntField("neg", -42)}
 		result := formatFieldsForTest(fields)
 		if !strings.Contains(result, "neg=-42") {
 			t.Errorf("Expected 'neg=-42' in result, got: %s", result)
@@ -183,9 +183,9 @@ func TestFormatFieldValue_EdgeCases(t *testing.T) {
 
 	t.Run("zero values", func(t *testing.T) {
 		fields := []Field{
-			{Key: "int_zero", Value: int(0)},
-			{Key: "str_empty", Value: ""},
-			{Key: "bool_false", Value: false},
+			NewIntField("int_zero", 0),
+			NewStringField("str_empty", ""),
+			NewBoolField("bool_false", false),
 		}
 		result := formatFieldsForTest(fields)
 		if !strings.Contains(result, "int_zero=0") {
@@ -205,7 +205,7 @@ func TestFormatFieldValue_EdgeCases(t *testing.T) {
 			Age  int
 		}
 		p := Person{Name: "John", Age: 30}
-		fields := []Field{{Key: "person", Value: p}}
+		fields := []Field{NewAnyField("person", p)}
 		result := formatFieldsForTest(fields)
 		// Should use fmt.Fprint for structs without custom JSON marshaler
 		if !strings.Contains(result, "person=") {
@@ -215,7 +215,7 @@ func TestFormatFieldValue_EdgeCases(t *testing.T) {
 
 	t.Run("very long string", func(t *testing.T) {
 		longStr := strings.Repeat("a", 10000)
-		fields := []Field{{Key: "long", Value: longStr}}
+		fields := []Field{NewStringField("long", longStr)}
 		result := formatFieldsForTest(fields)
 		if !strings.Contains(result, longStr) {
 			t.Errorf("Expected long string in output")
@@ -223,7 +223,7 @@ func TestFormatFieldValue_EdgeCases(t *testing.T) {
 	})
 
 	t.Run("unicode string", func(t *testing.T) {
-		fields := []Field{{Key: "unicode", Value: "日本語テスト"}}
+		fields := []Field{NewStringField("unicode", "日本語テスト")}
 		result := formatFieldsForTest(fields)
 		if !strings.Contains(result, "unicode=日本語テスト") {
 			t.Errorf("Expected unicode string in output, got: %s", result)
@@ -238,10 +238,10 @@ func TestFormatFieldValue_EdgeCases(t *testing.T) {
 func BenchmarkFormatTextWithFields(b *testing.B) {
 	formatter := NewMessageFormatter(&FormatterConfig{Format: LogFormatText})
 	fields := []Field{
-		{Key: "service", Value: "api"},
-		{Key: "port", Value: 8080},
-		{Key: "status", Value: "ok"},
-		{Key: "latency_ms", Value: 42},
+		NewStringField("service", "api"),
+		NewIntField("port", 8080),
+		NewStringField("status", "ok"),
+		NewIntField("latency_ms", 42),
 	}
 
 	b.ResetTimer()
