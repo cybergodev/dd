@@ -96,10 +96,27 @@ func TestLoggerEntryWithFieldsEmpty(t *testing.T) {
 // TestNewLoggerVariations pins New() against degenerate configs.
 func TestNewLoggerVariations(t *testing.T) {
 	t.Run("zero value config", func(t *testing.T) {
-		// Zero-value Config has Level=0 (LevelDebug), Format=0 (FormatText)
-		if _, err := New(Config{}); err != nil {
-			t.Errorf("New(zero Config) should not error: %v", err)
+		// Zero-value Config has Level=0 (LevelDebug), Format=0 (FormatText) and
+		// no targets, so build() falls back to a stdout writer: logging through
+		// this logger would write to the test process's stdout, so the
+		// assertions below cover observable state instead of output.
+		logger, err := New(Config{})
+		if err != nil {
+			t.Fatalf("New(zero Config) should not error: %v", err)
 		}
+		if logger == nil {
+			t.Fatal("New(zero Config) = nil logger, want a usable logger")
+		}
+		if got := logger.GetLevel(); got != LevelDebug {
+			t.Errorf("New(zero Config) level = %v, want LevelDebug (zero value)", got)
+		}
+		if got := logger.WriterCount(); got != 1 {
+			t.Errorf("New(zero Config) WriterCount() = %d, want 1 (stdout fallback)", got)
+		}
+		if logger.IsClosed() {
+			t.Error("New(zero Config) should return an open logger")
+		}
+		_ = logger.Close() // best-effort cleanup
 	})
 
 	t.Run("config with all targets nil", func(t *testing.T) {
@@ -128,49 +145,6 @@ func TestNewLoggerVariations(t *testing.T) {
 		}
 		defer func() { _ = logger.Close() }() // best-effort cleanup
 		logger.Info("test")
-	})
-}
-
-// TestTimeFormatBoundary pins timestamp formatting behavior at the extremes:
-// IncludeTime=false omits the stamp; an invalid layout must not panic or
-// suppress the entry.
-func TestTimeFormatBoundary(t *testing.T) {
-	t.Run("IncludeTime false produces no timestamp", func(t *testing.T) {
-		var buf bytes.Buffer
-		cfg := DefaultConfig()
-		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-		cfg.Level = LevelInfo
-		cfg.IncludeTime = false
-		cfg.IncludeLevel = false
-		cfg.DynamicCaller = false
-		logger, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer func() { _ = logger.Close() }() // best-effort cleanup
-
-		logger.Info("notime")
-		if !strings.Contains(buf.String(), "notime") {
-			t.Errorf("Expected 'notime' in output, got: %s", buf.String())
-		}
-	})
-
-	t.Run("Invalid time format still works", func(t *testing.T) {
-		var buf bytes.Buffer
-		cfg := DefaultConfig()
-		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-		cfg.Level = LevelInfo
-		cfg.TimeFormat = "invalid-format-string"
-		logger, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer func() { _ = logger.Close() }() // best-effort cleanup
-
-		logger.Info("test") // Should not panic
-		if buf.Len() == 0 {
-			t.Error("Should produce output even with invalid time format")
-		}
 	})
 }
 
@@ -226,105 +200,68 @@ func TestLoggerSecurityConfig(t *testing.T) {
 // ============================================================================
 
 // TestLoggerLogMethods drives every instance-level logging shape — plain,
-// formatted and structured — through one shared table.
+// generic, formatted and structured — through one shared table over a single
+// logger. Every row asserts its exact expectation unconditionally: either the
+// exact substrings must appear, or (gated rows) nothing may be written.
 func TestLoggerLogMethods(t *testing.T) {
-	t.Run("plain methods respect the level gate", func(t *testing.T) {
-		var buf bytes.Buffer
-		cfg := DefaultConfig()
-		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-		cfg.Level = LevelInfo
-		logger, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer func() { _ = logger.Close() }() // best-effort cleanup
+	var buf bytes.Buffer
+	cfg := DefaultConfig()
+	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+	logger, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer func() { _ = logger.Close() }() // best-effort cleanup
 
-		tests := []struct {
-			name   string
-			level  LogLevel
-			method func(...any)
-		}{
-			{"Debug", LevelDebug, logger.Debug},
-			{"Info", LevelInfo, logger.Info},
-			{"Warn", LevelWarn, logger.Warn},
-			{"Error", LevelError, logger.Error},
-		}
+	tests := []struct {
+		name     string
+		gate     LogLevel // level set on the shared logger before the call
+		invoke   func(*Logger)
+		want     []string // substrings required in the output when the call passes the gate
+		gatedOut bool     // true when the gate must suppress the call entirely
+	}{
+		// Plain family
+		{"Debug passes at Debug gate", LevelDebug, func(l *Logger) { l.Debug("debug plain msg") }, []string{"debug plain msg"}, false},
+		{"Debug gated at Info gate", LevelInfo, func(l *Logger) { l.Debug("debug gated msg") }, nil, true},
+		{"Info", LevelInfo, func(l *Logger) { l.Info("info plain msg") }, []string{"info plain msg"}, false},
+		{"Log", LevelInfo, func(l *Logger) { l.Log(LevelInfo, "log generic msg") }, []string{"log generic msg"}, false},
+		{"Warn", LevelInfo, func(l *Logger) { l.Warn("warn plain msg") }, []string{"warn plain msg"}, false},
+		{"Error", LevelInfo, func(l *Logger) { l.Error("error plain msg") }, []string{"error plain msg"}, false},
+		// Formatted family
+		{"Infof", LevelInfo, func(l *Logger) { l.Infof("info %s", "formatted") }, []string{"info formatted"}, false},
+		{"Logf", LevelInfo, func(l *Logger) { l.Logf(LevelInfo, "logf %d", 7) }, []string{"logf 7"}, false},
+		{"Warnf", LevelInfo, func(l *Logger) { l.Warnf("warn %v", true) }, []string{"warn true"}, false},
+		{"Errorf", LevelInfo, func(l *Logger) { l.Errorf("error %s", "formatted") }, []string{"error formatted"}, false},
+		// Structured family: message and fields must both render
+		{"DebugWith", LevelDebug, func(l *Logger) { l.DebugWith("debug structured", String("key", "value")) }, []string{"debug structured", "key=value"}, false},
+		{"InfoWith", LevelInfo, func(l *Logger) { l.InfoWith("info structured", String("key", "value")) }, []string{"info structured", "key=value"}, false},
+		{"LogWith", LevelInfo, func(l *Logger) { l.LogWith(LevelInfo, "logwith structured", String("key", "value")) }, []string{"logwith structured", "key=value"}, false},
+		{"WarnWith", LevelInfo, func(l *Logger) { l.WarnWith("warn structured", String("key", "value")) }, []string{"warn structured", "key=value"}, false},
+		{"ErrorWith", LevelInfo, func(l *Logger) { l.ErrorWith("error structured", String("key", "value")) }, []string{"error structured", "key=value"}, false},
+	}
 
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				buf.Reset()
-				tt.method("test message")
-				if tt.level >= LevelInfo && buf.Len() == 0 {
-					t.Errorf("%s should write output", tt.name)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := logger.SetLevel(tt.gate); err != nil {
+				t.Fatalf("SetLevel(%v) error: %v", tt.gate, err)
+			}
+			buf.Reset()
+			tt.invoke(logger)
+
+			output := buf.String()
+			if tt.gatedOut {
+				if output != "" {
+					t.Errorf("call below the %v gate must write nothing, got: %q", tt.gate, output)
 				}
-			})
-		}
-	})
-
-	t.Run("formatted methods", func(t *testing.T) {
-		var buf bytes.Buffer
-		cfg := DefaultConfig()
-		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-		cfg.Level = LevelDebug
-		logger, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer func() { _ = logger.Close() }() // best-effort cleanup
-
-		tests := []struct {
-			name   string
-			method func(string, ...any)
-		}{
-			{"Debugf", logger.Debugf},
-			{"Infof", logger.Infof},
-			{"Warnf", logger.Warnf},
-			{"Errorf", logger.Errorf},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				buf.Reset()
-				tt.method("test %s", "value")
-				if buf.Len() == 0 {
-					t.Errorf("%s should write output", tt.name)
+				return
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(output, want) {
+					t.Errorf("output should contain %q, got: %q", want, output)
 				}
-			})
-		}
-	})
-
-	t.Run("structured methods include fields", func(t *testing.T) {
-		var buf bytes.Buffer
-		cfg := DefaultConfig()
-		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-		cfg.Level = LevelDebug
-		logger, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		defer func() { _ = logger.Close() }() // best-effort cleanup
-
-		tests := []struct {
-			name   string
-			method func(string, ...Field)
-		}{
-			{"DebugWith", logger.DebugWith},
-			{"InfoWith", logger.InfoWith},
-			{"WarnWith", logger.WarnWith},
-			{"ErrorWith", logger.ErrorWith},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				buf.Reset()
-				tt.method("test", String("key", "value"))
-				output := buf.String()
-				if !strings.Contains(output, "test") || !strings.Contains(output, "key=value") {
-					t.Errorf("%s should write message and fields, got: %s", tt.name, output)
-				}
-			})
-		}
-	})
+			}
+		})
+	}
 }
 
 // TestFatalLogging drives the instance-level Fatal family through a
@@ -487,6 +424,84 @@ func TestIsLevelEnabled(t *testing.T) {
 	})
 }
 
+// TestNilLoggerLevelPredicates pins the nil-receiver branches of the level
+// predicates: every Is*Enabled on a nil *Logger reports false without
+// panicking, and the generic IsLevelEnabled agrees with them.
+func TestNilLoggerLevelPredicates(t *testing.T) {
+	var l *Logger
+
+	if l.IsDebugEnabled() {
+		t.Error("nil IsDebugEnabled() = true, want false")
+	}
+	if l.IsInfoEnabled() {
+		t.Error("nil IsInfoEnabled() = true, want false")
+	}
+	if l.IsWarnEnabled() {
+		t.Error("nil IsWarnEnabled() = true, want false")
+	}
+	if l.IsErrorEnabled() {
+		t.Error("nil IsErrorEnabled() = true, want false")
+	}
+	if l.IsFatalEnabled() {
+		t.Error("nil IsFatalEnabled() = true, want false")
+	}
+	if l.IsLevelEnabled(LevelFatal) {
+		t.Error("nil IsLevelEnabled(LevelFatal) = true, want false")
+	}
+}
+
+// TestLevelEnabledMatrix pins the full configured-level × predicate truth
+// table with hard-coded expectations: predicate P at configured level L is
+// enabled exactly when P >= L, IsLevelEnabled(LevelFatal) stays true for every
+// valid gate, and IsLevelEnabled(LevelFatal+1) is false at every gate —
+// matching the shouldLog level gate.
+func TestLevelEnabledMatrix(t *testing.T) {
+	logger, err := New(Config{Targets: []OutputTarget{CustomOutput(io.Discard)}})
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer func() { _ = logger.Close() }() // best-effort cleanup
+
+	tests := []struct {
+		name                            string
+		setLevel                        LogLevel
+		debug, info, warn, lgErr, fatal bool // convenience predicates
+		fatalGeneric, aboveFatal        bool // IsLevelEnabled(LevelFatal), IsLevelEnabled(LevelFatal+1)
+	}{
+		{"debug", LevelDebug, true, true, true, true, true, true, false},
+		{"info", LevelInfo, false, true, true, true, true, true, false},
+		{"warn", LevelWarn, false, false, true, true, true, true, false},
+		{"error", LevelError, false, false, false, true, true, true, false},
+		{"fatal", LevelFatal, false, false, false, false, true, true, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := logger.SetLevel(tt.setLevel); err != nil {
+				t.Fatalf("SetLevel(%v) error: %v", tt.setLevel, err)
+			}
+			checks := []struct {
+				name string
+				got  bool
+				want bool
+			}{
+				{"IsDebugEnabled()", logger.IsDebugEnabled(), tt.debug},
+				{"IsInfoEnabled()", logger.IsInfoEnabled(), tt.info},
+				{"IsWarnEnabled()", logger.IsWarnEnabled(), tt.warn},
+				{"IsErrorEnabled()", logger.IsErrorEnabled(), tt.lgErr},
+				{"IsFatalEnabled()", logger.IsFatalEnabled(), tt.fatal},
+				{"IsLevelEnabled(LevelFatal)", logger.IsLevelEnabled(LevelFatal), tt.fatalGeneric},
+				{"IsLevelEnabled(LevelFatal+1)", logger.IsLevelEnabled(LevelFatal + 1), tt.aboveFatal},
+			}
+			for _, c := range checks {
+				if c.got != c.want {
+					t.Errorf("%s at %v = %v, want %v", c.name, tt.setLevel, c.got, c.want)
+				}
+			}
+		})
+	}
+}
+
 // ============================================================================
 // LOGGER EDGE CASES
 // ============================================================================
@@ -572,6 +587,13 @@ func TestLoggerEdgeCases(t *testing.T) {
 		logger.InfoWith("test")
 		if buf.Len() == 0 {
 			t.Error("InfoWith with no fields should produce output")
+		}
+
+		// An empty message must not drop the structured fields.
+		buf.Reset()
+		logger.InfoWith("", String("key", "value"))
+		if !strings.Contains(buf.String(), "key=value") {
+			t.Errorf("fields should survive an empty message, got: %q", buf.String())
 		}
 	})
 
@@ -723,16 +745,20 @@ func TestLoggerClose(t *testing.T) {
 	_ = stdoutLogger.Close() // Should not panic or exit (best-effort)
 }
 
-// TestTimeFormatConfiguration pins IncludeTime/TimeFormat combinations.
+// TestTimeFormatConfiguration pins IncludeTime/TimeFormat combinations,
+// including the layout edge case: a non-reference layout (no date elements)
+// validates as a literal, so the stamp renders verbatim and the entry is
+// neither dropped nor panicked on.
 func TestTimeFormatConfiguration(t *testing.T) {
 	tests := []struct {
 		name        string
 		includeTime bool
 		timeFormat  string
-		expected    string
+		expected    []string
 	}{
-		{"CustomFormat", true, "2006-01-02", "-"},
-		{"Disabled", false, "", "test message"},
+		{"CustomFormat", true, "2006-01-02", []string{"-", "test message"}},
+		{"Disabled", false, "", []string{"test message"}},
+		{"LiteralLayout", true, "invalid-format-string", []string{"invalid-format-string", "test message"}},
 	}
 
 	for _, tt := range tests {
@@ -753,8 +779,11 @@ func TestTimeFormatConfiguration(t *testing.T) {
 
 			logger.Info("test message")
 
-			if !strings.Contains(buf.String(), tt.expected) {
-				t.Errorf("%s output should contain %q, got: %s", tt.name, tt.expected, buf.String())
+			output := buf.String()
+			for _, expected := range tt.expected {
+				if !strings.Contains(output, expected) {
+					t.Errorf("%s output should contain %q, got: %s", tt.name, expected, output)
+				}
 			}
 		})
 	}
@@ -766,6 +795,44 @@ func TestTimeFormatConfiguration(t *testing.T) {
 
 // TestLoggerShutdown pins the Shutdown lifecycle: clean completion, the
 // already-closed no-op, and post-shutdown state.
+// TestTimeFieldSubSecondPrecisionDefaultFormat pins the AD-002 M7 fix
+// end-to-end: a Time field renders full sub-second precision under the
+// default layout in both text and JSON formats (the internal formatter
+// tests pin the rendering layer; this pins the logger pipeline).
+func TestTimeFieldSubSecondPrecisionDefaultFormat(t *testing.T) {
+	ts := time.Unix(1000000000, 123456789).UTC()
+	want := "2001-09-09T01:46:40.123456789Z"
+
+	for _, tc := range []struct {
+		name   string
+		format LogFormat
+	}{
+		{"text", FormatText},
+		{"json", FormatJSON},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Targets = nil
+			cfg.Format = tc.format
+			cfg.IncludeTime = false
+			cfg.IncludeLevel = false
+			logger, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer func() { _ = logger.Close() }()
+
+			var buf bytes.Buffer
+			if err := logger.AddWriter(&buf); err != nil {
+				t.Fatalf("AddWriter: %v", err)
+			}
+			logger.InfoWith("m", Time("t", ts))
+			if !strings.Contains(buf.String(), want) {
+				t.Fatalf("%s output missing sub-second time %s: %q", tc.name, want, buf.String())
+			}
+		})
+	}
+}
 func TestLoggerShutdown(t *testing.T) {
 	t.Run("Shutdown closes the logger", func(t *testing.T) {
 		var buf bytes.Buffer
@@ -801,33 +868,6 @@ func TestLoggerShutdown(t *testing.T) {
 			t.Errorf("Shutdown on already-closed logger error = %v", err)
 		}
 	})
-}
-
-// ============================================================================
-// HOOKS ON THE LOGGER
-// ============================================================================
-
-// TestSetHooks pins SetHooks accepting a registry and clearing with nil.
-func TestSetHooks(t *testing.T) {
-	logger, err := New(DefaultConfig())
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	registry := NewHookRegistry()
-	registry.Add(HookBeforeLog, func(ctx context.Context, h *HookContext) error {
-		return nil
-	})
-
-	if err := logger.SetHooks(registry); err != nil {
-		t.Errorf("SetHooks error = %v", err)
-	}
-
-	// Set nil hooks
-	if err := logger.SetHooks(nil); err != nil {
-		t.Errorf("SetHooks(nil) error = %v", err)
-	}
 }
 
 // ============================================================================
@@ -1304,36 +1344,98 @@ func (c countingStringer) String() string {
 	return "counted"
 }
 
-// TestLoggerEntrySkipsFormattingWhenLevelDisabled verifies that the entry layer
-// (LoggerEntry.Log/Logf) formats its arguments only after the level gate
-// passes — the same contract (*Logger).Log/Logf already honor. A disabled
-// level must not evaluate user String()/Error() methods or format strings.
+// TestLoggerEntrySkipsFormattingWhenLevelDisabled verifies that the entry
+// layer formats its arguments only after the level gate passes — the same
+// contract (*Logger).Log/Logf already honor — that a gate pass writes exactly
+// once, and that nil entries and entries without a logger are safe no-ops.
+// Absorbs the former errors_test.go TestEntryDispatchGate rows.
 func TestLoggerEntrySkipsFormattingWhenLevelDisabled(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.Level = LevelError
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	defer func() { _ = logger.Close() }()
+	t.Run("gate rejection skips argument formatting", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := DefaultConfig()
+		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+		cfg.Level = LevelError
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = logger.Close() }()
 
-	var calls int32
-	entry := logger.WithFields(String("request_id", "abc123"))
+		var calls int32
+		entry := logger.WithFields(String("request_id", "abc123"))
 
-	// Below the configured level: neither Log's direct String() call nor
-	// Logf's %v formatting (which also invokes String()) may run.
-	entry.Info(countingStringer{calls: &calls})
-	entry.Infof("value=%v", countingStringer{calls: &calls})
-	if calls != 0 {
-		t.Errorf("String() ran %d times for a disabled level, want 0", calls)
-	}
+		// Below the configured level: neither Log's direct String() call nor
+		// Logf's %v formatting (which also invokes String()) may run — through
+		// the public wrappers and the dispatchers directly alike.
+		entry.Info(countingStringer{calls: &calls})
+		entry.Infof("value=%v", countingStringer{calls: &calls})
+		entry.entryLogDispatch(LevelInfo, countingStringer{calls: &calls})
+		entry.entryLogfDispatch(LevelInfo, "%v", countingStringer{calls: &calls})
+		if calls != 0 {
+			t.Errorf("String() ran %d times for a disabled level, want 0", calls)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("disabled-level calls wrote output: %q", buf.String())
+		}
+	})
 
-	// At/above the configured level: formatting runs exactly once per call.
-	entry.Error(countingStringer{calls: &calls})
-	entry.Errorf("value=%v", countingStringer{calls: &calls})
-	if calls != 2 {
-		t.Errorf("String() ran %d times for enabled levels, want 2", calls)
-	}
+	t.Run("gate pass formats the arguments and writes exactly once", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := DefaultConfig()
+		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+		cfg.Level = LevelWarn // Error and Warn both pass this gate
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = logger.Close() }()
+
+		var calls int32
+		entry := logger.WithField("k", "v")
+
+		// At/above the configured level: formatting runs exactly once per call
+		// and each call lands exactly one line.
+		entry.Error(countingStringer{calls: &calls})
+		entry.Errorf("value=%v", countingStringer{calls: &calls})
+		if calls != 2 {
+			t.Errorf("String() ran %d times for enabled levels, want 2", calls)
+		}
+		if lines := strings.Count(buf.String(), "\n"); lines != 2 {
+			t.Errorf("two enabled calls wrote %d lines, want 2: %q", lines, buf.String())
+		}
+
+		buf.Reset()
+		entry.entryLogDispatch(LevelWarn, "lazy-df21")
+		if lines := strings.Count(buf.String(), "\n"); lines != 1 {
+			t.Errorf("one dispatch wrote %d lines, want exactly 1: %q", lines, buf.String())
+		}
+		if !strings.Contains(buf.String(), "lazy-df21") {
+			t.Errorf("output %q does not contain the dispatched message", buf.String())
+		}
+
+		buf.Reset()
+		entry.entryLogfDispatch(LevelWarn, "formatted-%d", 42)
+		if lines := strings.Count(buf.String(), "\n"); lines != 1 {
+			t.Errorf("one formatted dispatch wrote %d lines, want exactly 1: %q", lines, buf.String())
+		}
+		if !strings.Contains(buf.String(), "formatted-42") {
+			t.Errorf("output %q does not contain the formatted message", buf.String())
+		}
+	})
+
+	t.Run("nil entry is a no-op", func(t *testing.T) {
+		var e *LoggerEntry
+		e.entryLogDispatch(LevelInfo, "boom")        // must not panic
+		e.entryLogfDispatch(LevelInfo, "boom %v", 1) // must not panic
+		e.entryLogWithDispatch(LevelInfo, "boom", String("k", "v"))
+	})
+
+	t.Run("entry with nil logger is a no-op", func(t *testing.T) {
+		e := &LoggerEntry{}
+		e.entryLogDispatch(LevelInfo, "boom")        // must not panic
+		e.entryLogfDispatch(LevelInfo, "boom %v", 1) // must not panic
+		e.entryLogWithDispatch(LevelInfo, "boom", String("k", "v"))
+	})
 }
 
 // ============================================================================
@@ -1615,6 +1717,75 @@ func TestLevelResolver(t *testing.T) {
 
 		if logger.IsLevelEnabled(LevelFatal + 1) {
 			t.Error("levels above LevelFatal must be reported disabled, matching the gate")
+		}
+	})
+
+	// Migrated from package_api_test.go's TestConfigLevelResolver.
+	t.Run("default config installs no resolver", func(t *testing.T) {
+		if cfg := DefaultConfig(); cfg.LevelResolver != nil {
+			t.Error("DefaultConfig().LevelResolver != nil, want nil (dynamic resolution is opt-in)")
+		}
+
+		var buf bytes.Buffer
+		logger := newLogger(t, &buf)
+		if logger.GetLevelResolver() != nil {
+			t.Error("fresh logger from a default config must not carry a resolver")
+		}
+	})
+
+	// Migrated from package_api_test.go's TestConfigLevelResolver.
+	t.Run("Clone preserves LevelResolver", func(t *testing.T) {
+		cfg := NewTestConfigWithBuffer(&bytes.Buffer{})
+		cfg.LevelResolver = func(context.Context) LogLevel { return LevelError }
+
+		clone := cfg.Clone()
+		if clone.LevelResolver == nil {
+			t.Fatal("Clone() dropped the LevelResolver, want the function value preserved")
+		}
+		// Function values are shared by Clone, not deep-copied — compare
+		// behavior (same input, same level), not pointer identity.
+		if got := clone.LevelResolver(context.Background()); got != LevelError {
+			t.Errorf("cloned resolver returned %v, want LevelError", got)
+		}
+
+		var buf bytes.Buffer
+		clone.Targets = []OutputTarget{CustomOutput(&buf)}
+		logger, err := New(clone)
+		if err != nil {
+			t.Fatalf("New(cloned config) error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
+
+		if logger.GetLevelResolver() == nil {
+			t.Fatal("logger built from the cloned config must carry the resolver")
+		}
+		if logger.IsLevelEnabled(LevelInfo) {
+			t.Error("IsLevelEnabled(LevelInfo) = true under the cloned Error-level resolver, want false")
+		}
+	})
+
+	// Migrated from package_api_test.go's TestConfigLevelResolver: the
+	// constructor wiring pin — a resolver set on Config gates real entries.
+	t.Run("constructor installs resolver from Config", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := NewTestConfigWithBuffer(&buf)
+		cfg.LevelResolver = func(context.Context) LogLevel { return LevelError }
+
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
+
+		logger.Info("resolver-dropped") // gated out by the resolver
+		logger.Error("resolver-kept")
+
+		out := buf.String()
+		if strings.Contains(out, "resolver-dropped") {
+			t.Error("Info message passed a resolver set to LevelError")
+		}
+		if !strings.Contains(out, "resolver-kept") {
+			t.Error("Error message was dropped by a resolver set to LevelError")
 		}
 	})
 }
@@ -2078,26 +2249,6 @@ func TestLevelResolverClampsOutOfRange(t *testing.T) {
 	})
 }
 
-// TestEmptyMessageWithFields pins that an empty message with fields still
-// logs the fields.
-func TestEmptyMessageWithFields(t *testing.T) {
-	var buf bytes.Buffer
-	cfg := DefaultConfig()
-	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-	cfg.Level = LevelInfo
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	logger.InfoWith("", String("key", "value"))
-
-	if !strings.Contains(buf.String(), "key=value") {
-		t.Errorf("Expected 'key=value' in output, got: %s", buf.String())
-	}
-}
-
 // TestEntryPresetFieldsPrefiltered pins the WithFields-time field filtering:
 // with no hooks/audit/validation, a sensitive preset field is redacted on
 // every entry log call and the redaction is stable across calls (the
@@ -2183,5 +2334,351 @@ func TestEntryWithHooksKeepsPerCallFilterTiming(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "secret123") {
 		t.Errorf("sensitive preset value leaked: %s", buf.String())
+	}
+}
+
+// TestLogFilteredPrefilteredHooksWindowBackstop calls logFilteredPrefiltered
+// directly to pin both branches. Hooks branch (the rare AddHook window between
+// WithFields' pre-filter and the log call): fields are re-run through
+// processFields, so the redaction still applies and HookOnFilter fires.
+// No-hooks branch (the fast path): fields are trusted as pre-filtered and
+// written verbatim — processFields is skipped, so no second redaction pass.
+func TestLogFilteredPrefilteredHooksWindowBackstop(t *testing.T) {
+	t.Run("hooks branch re-filters and fires HookOnFilter", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := DefaultConfig()
+		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+		cfg.Format = FormatJSON
+		cfg.Level = LevelInfo
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
+
+		var firedFields []string
+		if err := logger.AddHook(HookOnFilter, func(ctx context.Context, h *HookContext) error {
+			if key, ok := h.Metadata["field"].(string); ok {
+				firedFields = append(firedFields, key)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("AddHook error: %v", err)
+		}
+
+		// Direct call, shaped as the entry dispatcher makes it in the window
+		// where hooks appeared after WithFields already pre-filtered.
+		logger.logFilteredPrefiltered(LevelInfo, "backstop msg", []Field{String("password", "secret123")}, "caller:1", 0)
+
+		out := buf.String()
+		if !strings.Contains(out, "backstop msg") {
+			t.Errorf("entry did not render through the backstop: %q", out)
+		}
+		if strings.Contains(out, "secret123") {
+			t.Errorf("sensitive field was not re-filtered by the backstop: %q", out)
+		}
+		if !strings.Contains(out, "password") || !strings.Contains(out, "[REDACTED]") {
+			t.Errorf("redacted field missing from output: %q", out)
+		}
+		if len(firedFields) != 1 || firedFields[0] != "password" {
+			t.Errorf("HookOnFilter fired for fields %v, want exactly once for password", firedFields)
+		}
+	})
+
+	t.Run("no hooks: fast path writes prefiltered fields verbatim", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := DefaultConfig()
+		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+		cfg.Format = FormatJSON
+		cfg.Level = LevelInfo
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
+
+		logger.logFilteredPrefiltered(LevelInfo, "fastpath msg", []Field{String("password", "secret123")}, "caller:1", 0)
+
+		out := buf.String()
+		if !strings.Contains(out, "fastpath msg") {
+			t.Errorf("entry did not render through the fast path: %q", out)
+		}
+		// Contract: the fast path trusts its caller. WithFields pre-filtered
+		// the fields already, and processFields is skipped here so the
+		// pre-filtered result is written verbatim.
+		if !strings.Contains(out, "secret123") {
+			t.Errorf("fast path re-filtered fields that should pass through verbatim: %q", out)
+		}
+		if !strings.Contains(out, "password") {
+			t.Errorf("field missing from fast-path output: %q", out)
+		}
+	})
+}
+
+// TestLogCoreWithDepthRateLimitedAuditBranch drives both rate-limit drop
+// branches with an audit logger attached: the post-format byte gate inside
+// logCoreWithDepth and the pre-format message gate inside shouldLog must each
+// emit a RATE_LIMIT_EXCEEDED audit event for every dropped entry.
+func TestLogCoreWithDepthRateLimitedAuditBranch(t *testing.T) {
+	// newAuditLogger builds a logger whose Security has only the given rate
+	// limit active (no sensitive filter, so no other audit event types fire)
+	// and an async audit trail writing JSON to a temp file.
+	newAuditLogger := func(t *testing.T, rateLimit *RateLimitConfig) (*Logger, string) {
+		t.Helper()
+		auditPath := filepath.Join(t.TempDir(), "audit.log")
+		f, err := os.Create(auditPath)
+		if err != nil {
+			t.Fatalf("create audit file: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Close() }) // Output is caller-owned; audit teardown never closes it
+
+		cfg := DefaultConfig()
+		cfg.Level = LevelInfo
+		cfg.Targets = []OutputTarget{CustomOutput(io.Discard)}
+		cfg.Security = &SecurityConfig{RateLimitConfig: rateLimit}
+		cfg.Audit = &AuditConfig{
+			Enabled:         true,
+			Output:          f,
+			BufferSize:      100,
+			JSONFormat:      true,
+			MinimumSeverity: AuditSeverityInfo,
+		}
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		t.Cleanup(func() { _ = logger.Close() }) // best-effort; explicit Close below drains the audit trail
+		return logger, auditPath
+	}
+
+	t.Run("byte gate drop emits audit event", func(t *testing.T) {
+		logger, auditPath := newAuditLogger(t, &RateLimitConfig{
+			MaxMessagesPerSecond: 0, // message gate off: only the byte gate fires
+			MaxBytesPerSecond:    1, // every formatted line exceeds this, so every call is dropped
+			BurstSize:            0,
+			Strategy:             RateLimitStrategyDrop,
+		})
+
+		const calls = 20
+		for range calls {
+			logger.Info("byte gate audit probe")
+		}
+
+		stats := logger.auditLogger.Stats()
+		if got := stats.ByType[AuditEventRateLimitExceeded]; got != calls {
+			t.Errorf("RATE_LIMIT_EXCEEDED audit events = %d, want %d (every call trips the 1-byte budget), stats: %+v", got, calls, stats)
+		}
+		if stats.Dropped != 0 {
+			t.Errorf("audit dropped %d events, want 0 (buffer holds %d)", stats.Dropped, stats.BufferSize)
+		}
+
+		// Close drains the async audit worker; only then is the file complete.
+		if err := logger.Close(); err != nil {
+			t.Errorf("Close() error: %v", err)
+		}
+
+		data, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatalf("read audit file: %v", err)
+		}
+		if !strings.Contains(string(data), "log message byte-limited") {
+			t.Errorf("audit trail missing the byte-gate event: %s", data)
+		}
+	})
+
+	t.Run("message gate drop emits audit event", func(t *testing.T) {
+		logger, auditPath := newAuditLogger(t, &RateLimitConfig{
+			MaxMessagesPerSecond: 2, // the first two calls of the window pass, every later call trips
+			MaxBytesPerSecond:    0, // byte gate off
+			BurstSize:            0,
+			Strategy:             RateLimitStrategyDrop,
+		})
+
+		const calls = 30
+		for range calls {
+			logger.Info("message gate audit probe")
+		}
+
+		stats := logger.auditLogger.Stats()
+		if got := stats.ByType[AuditEventRateLimitExceeded]; got == 0 {
+			t.Errorf("RATE_LIMIT_EXCEEDED audit events = 0, want >0 for %d calls against a 2-message budget, stats: %+v", calls, stats)
+		}
+
+		if err := logger.Close(); err != nil {
+			t.Errorf("Close() error: %v", err)
+		}
+
+		data, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatalf("read audit file: %v", err)
+		}
+		if !strings.Contains(string(data), "log message rate limited") {
+			t.Errorf("audit trail missing the message-gate event: %s", data)
+		}
+	})
+}
+
+// TestEntryWithFamilyPrefilteredFastPath pins the With-family
+// zero-extra-fields dispatch (the entry's prefiltered fast path): preset
+// fields render exactly once — the sensitive key is redacted once, not
+// re-processed — the fast path consumes exactly one sampling slot per call,
+// and an entry below the logger level consumes nothing at all.
+func TestEntryWithFamilyPrefilteredFastPath(t *testing.T) {
+	newEntry := func(t *testing.T, logger *Logger) *LoggerEntry {
+		t.Helper()
+		return logger.WithFields(String("user", "alice"), String("password", "secret123"))
+	}
+
+	t.Run("zero extra fields render preset fields with single redaction", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := DefaultConfig()
+		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
+
+		entry := newEntry(t, logger)
+		entry.InfoWith("with-family fast path") // zero extra fields: the path under test
+
+		out := buf.String()
+		if !strings.Contains(out, "with-family fast path") {
+			t.Errorf("message missing from output: %q", out)
+		}
+		if !strings.Contains(out, "alice") {
+			t.Errorf("non-sensitive preset field missing from output: %q", out)
+		}
+		if strings.Contains(out, "secret123") {
+			t.Errorf("sensitive preset value leaked: %q", out)
+		}
+		if n := strings.Count(out, "[REDACTED]"); n != 1 {
+			t.Errorf("[REDACTED] appears %d times, want exactly 1 (no double processing)", n)
+		}
+	})
+
+	t.Run("fast path consumes exactly one sampling slot per call", func(t *testing.T) {
+		// Initial=4, Thereafter=0: the first 4 gated calls pass, then all are
+		// dropped. A double-gated path would spend two slots per call and drop
+		// the third message.
+		rec := NewLoggerRecorder()
+		logger, err := rec.NewLogger()
+		if err != nil {
+			t.Fatalf("NewLogger error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
+		logger.SetSampling(&SamplingConfig{Enabled: true, Initial: 4, Thereafter: 0})
+
+		entry := newEntry(t, logger)
+		for range 3 {
+			entry.InfoWith("slot probe")
+		}
+
+		if got := rec.Count(); got != 3 {
+			t.Errorf("3 fast-path calls recorded %d entries, want 3 (a second gate would have consumed the budget)", got)
+		}
+	})
+
+	t.Run("gated-out With-family call consumes no sampling slot", func(t *testing.T) {
+		// Initial=1, Thereafter=0: only the first gated call may pass. The
+		// gated-out call must return before the sampling counter — if it
+		// consumed a slot, the follow-up allowed call would be the second
+		// consumer and be dropped.
+		rec := NewLoggerRecorder()
+		logger, err := rec.NewLogger()
+		if err != nil {
+			t.Fatalf("NewLogger error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
+		if err := logger.SetLevel(LevelError); err != nil {
+			t.Fatalf("SetLevel(LevelError) error: %v", err)
+		}
+		logger.SetSampling(&SamplingConfig{Enabled: true, Initial: 1, Thereafter: 0})
+
+		entry := newEntry(t, logger)
+		entry.InfoWith("gated out") // below level: early return before any consumption
+		if got := rec.Count(); got != 0 {
+			t.Fatalf("entry below the logger level was recorded: %d entries", got)
+		}
+
+		if err := logger.SetLevel(LevelInfo); err != nil {
+			t.Fatalf("SetLevel(LevelInfo) error: %v", err)
+		}
+		entry.InfoWith("passes the gate")
+		if got := rec.Count(); got != 1 {
+			t.Errorf("allowed call recorded %d entries total, want 1 (a gated-out call must not consume a sampling slot)", got)
+		}
+	})
+}
+
+// TestHookOnFilterReentrancySuppressed pins the reentrancy guard's pre-funnel
+// coverage: a HookOnFilter hook whose own output triggers another redaction
+// must be bounded, not recurse without limit. The filter-hook dispatch runs in
+// the pre-funnel phase (processFields/applyMessageSecurity), so before the
+// fireFilterHook frame was counted the detector saw zero counted frames on that
+// stack and a logging audit hook redacting its own message ended in an
+// unrecoverable goroutine stack overflow.
+func TestHookOnFilterReentrancySuppressed(t *testing.T) {
+	tests := []struct {
+		name    string
+		trigger func(l *Logger)
+		hookMsg string
+	}{
+		{
+			name: "field-key redaction chain",
+			trigger: func(l *Logger) {
+				l.InfoWith("login attempt", String("password", "secret123"))
+			},
+			hookMsg: "audit: password=hunter2 observed in field",
+		},
+		{
+			name: "message redaction chain",
+			trigger: func(l *Logger) {
+				l.Info("connect failed with password=hunter2")
+			},
+			hookMsg: "audit: password=hunter2 observed in message",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			cfg := DefaultConfig()
+			cfg.Level = LevelInfo
+			cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+			cfg.Security = DefaultSecurityConfig()
+
+			var fired atomic.Int64
+			logger, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New() error: %v", err)
+			}
+			// no meaningful recovery for a test call
+			if err := logger.AddHook(HookOnFilter, func(ctx context.Context, h *HookContext) error {
+				fired.Add(1)
+				// The hook logs a credential-shaped message: redacting it
+				// re-enters HookOnFilter, and the guard must suppress the
+				// nested dispatch instead of recursing.
+				logger.Warn(tt.hookMsg)
+				return nil
+			}); err != nil {
+				t.Fatalf("AddHook() error: %v", err)
+			}
+
+			tt.trigger(logger)
+			_ = logger.Close() // best-effort cleanup
+
+			if got := fired.Load(); got != 1 {
+				t.Errorf("HookOnFilter fired %d time(s), want 1 (outer dispatch only; nested dispatch suppressed)", got)
+			}
+			if out := buf.String(); !strings.Contains(out, "[REDACTED]") {
+				t.Errorf("redaction marker missing from output: %s", out)
+			}
+			// The hook's own entry must still be written (suppression means
+			// write-without-hooks, not drop).
+			if out := buf.String(); !strings.Contains(out, "audit:") {
+				t.Errorf("hook's entry missing from output: %s", out)
+			}
+		})
 	}
 }

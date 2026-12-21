@@ -131,6 +131,36 @@ Sensitive keywords detected:
 - credit_card, creditcard
 - ssn, social_security
 
+#### Value-Shape Coverage
+
+Pattern-based value scanning reaches every field shape whose output rendering can carry text:
+
+- Plain strings, including plain strings boxed inside `dd.Any(...)` / `WithField(...)` values
+- `error` and `fmt.Stringer` renderings, including pointer receivers (`errors.New` values)
+- Named string types (`type SQL string`) and named scalar types with a `String()` method
+- Pointer dereferences (`*string` and pointers to scannable values)
+- `[]byte` values, scanned both as raw text and in the base64 form a JSON encoder emits
+- Map keys — a secret used as a map key is redacted like a value
+
+Before pattern scanning, hidden control bytes (null, DEL, ANSI escapes, BOM,
+zero-width/bidi characters, other C0 controls) are normalized away. Without this,
+an attacker-controlled string like `password\x00=hunter2` could dodge the patterns'
+separator rules and then appear as clean, unredacted text once the output sanitizer
+removed the null byte. Two normalization variants run (delete and space-substitute)
+so both a hidden byte *inside* a keyword and one *replacing* a separator are caught.
+
+**Known residual limits** (accepted trade-offs, documented for completeness):
+
+- Bytes produced by a custom `MarshalJSON`/`MarshalText` derived from unexported
+  struct fields are not swept — the reflection walk cannot see them. Prefer
+  exported fields or `String()` for sensitive payloads.
+- Top-level field keys are name-classified (sensitive-key list) but not pattern-scanned
+  as values.
+- Value-side Unicode confusables (e.g. Cyrillic `а` inside `password`) are not folded —
+  only key-side folding exists.
+- A pattern whose match extends more than ~4 KB past the message truncation point
+  (custom patterns; built-in PEM blocks fit) can straddle the truncation boundary.
+
 ### 2. Injection Attack Prevention
 
 DD automatically protects against log injection attacks through message sanitization.
@@ -164,6 +194,17 @@ logger.Info("User input: \nmalicious\nlog\nentry")
 - Line/Paragraph Separators (U+2028, U+2029)
 - Bidirectional Formatting (U+202A-U+202E)
 - Byte Order Mark (BOM, U+FEFF)
+
+**Structured Field Key and Value Escaping**: Prevents log forging through caller-derived
+structured fields. Field values are quoted and control-character-escaped; field keys are
+JSON-escaped in JSON output (compact and pretty) and quoted when they contain spaces,
+quotes, backslashes, or control characters in text output. Message-classified Unicode
+controls (U+2028/U+2029 line separators, bidi marks, BOM) are escaped as visible
+`\uXXXX` sequences in text output and match `encoding/json`'s own escaping in JSON
+output. Rendered `fmt.Stringer`/`error` field values pass through the same sanitization
+as messages, so a newline inside a `String()`/`Error()` result cannot forge log lines.
+A hostile key — for example a request header name — can therefore neither forge
+additional log lines nor inject JSON members into the output.
 
 **Message Size Limiting**: Prevents memory exhaustion attacks
 ```go
@@ -600,6 +641,25 @@ for _, err := range hookErrors {
 hookErrors = hookErrors[:0]
 mu.Unlock()
 ```
+
+### 10. Know the Durability and Blocking Boundaries
+
+- **Writes are synchronous**: a writer that blocks (a wedged network stream, a
+  full pipe) blocks log calls. Panic paths, the fatal flush timeout, and the
+  non-blocking audit channel are bounded, but a hung writer is not — choose
+  writer implementations accordingly.
+- **fsync is opt-in**: entries are acknowledged once they reach the OS page
+  cache. Set `FileWriterConfig.Sync` (or `OutputTarget.Sync` for file targets)
+  when entries must survive a power loss — audit-grade deployments should turn
+  it on and accept the throughput cost. Without it, a crash can lose entries
+  the caller saw acknowledged, which also means a signed audit log can show a
+  sequence gap indistinguishable from tampering (see "gap vs tamper" in the
+  audit sequence documentation).
+- **BufferedWriter retains acknowledged lines** across a failed flush and
+  retries them; only when retention would exceed the buffer capacity are the
+  oldest whole lines dropped, counted in `BufferedWriter.DroppedLines()`.
+- **`LoggerRecorder` keeps every parsed entry in memory** — it is a test
+  utility; do not attach it to a long-running service logger.
 
 ---
 

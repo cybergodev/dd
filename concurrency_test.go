@@ -60,73 +60,87 @@ func (b *threadSafeBuffer) Write(p []byte) (n int, err error) {
 // CONCURRENT LOGGING
 // ============================================================================
 
-// TestConcurrentLogging hammers one logger from many goroutines; the
-// contract is output produced, no panics, no races.
-func TestConcurrentLogging(t *testing.T) {
-	safeWriter := &threadSafeWriter{w: &bytes.Buffer{}}
-	cfg := DefaultConfig()
-	cfg.Level = LevelInfo
-	cfg.IncludeTime = false
-	cfg.IncludeLevel = false
-	cfg.Targets = []OutputTarget{CustomOutput(safeWriter)}
-	cfg.Security = &SecurityConfig{SensitiveFilter: nil}
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
+// probeIDKey avoids a built-in string key colliding across packages (SA1029).
+type probeIDKey struct{}
+
+// TestConcurrentLoggingSmoke hammers one logger from many goroutines under
+// three config knobs (plain, sampling, per-call context value); the contract
+// for every row is output produced with no panics and no races under -race,
+// and for the sampling row a line count within the sampling budget.
+func TestConcurrentLoggingSmoke(t *testing.T) {
+	tests := []struct {
+		name        string
+		goroutines  int
+		messages    int
+		sampling    *SamplingConfig
+		withContext bool
+		wantSubstr  string
+	}{
+		{"plain", 100, 10, nil, false, "goroutine "},
+		{"sampling", 20, 50, &SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10}, false, "goroutine "},
+		{"context-value", 50, 1, nil, true, "concurrent msg"},
 	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
 
-	const goroutines = 100
-	const messagesPerGoroutine = 10
-
-	var wg sync.WaitGroup
-	for i := range goroutines {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := range messagesPerGoroutine {
-				logger.Info(fmt.Sprintf("goroutine %d message %d", id, j))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			safeWriter := &threadSafeWriter{w: &bytes.Buffer{}}
+			cfg := DefaultConfig()
+			cfg.Level = LevelInfo
+			cfg.IncludeTime = false
+			cfg.IncludeLevel = false
+			cfg.Targets = []OutputTarget{CustomOutput(safeWriter)}
+			cfg.Security = &SecurityConfig{SensitiveFilter: nil}
+			cfg.Sampling = tt.sampling
+			logger, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New() error: %v", err)
 			}
-		}(i)
-	}
-	wg.Wait()
+			defer func() { _ = logger.Close() }() // best-effort cleanup
 
-	if len(safeWriter.String()) == 0 {
-		t.Error("Concurrent logging should produce output")
-	}
-}
-
-// TestConcurrentSamplingLog hammers one logger with sampling enabled from
-// many goroutines; the contract is no panics, no deadlocks, no races.
-func TestConcurrentSamplingLog(t *testing.T) {
-	safeWriter := &threadSafeWriter{w: &bytes.Buffer{}}
-	cfg := DefaultConfig()
-	cfg.Targets = []OutputTarget{CustomOutput(safeWriter)}
-	cfg.Level = LevelInfo
-	cfg.Sampling = &SamplingConfig{
-		Enabled:    true,
-		Initial:    100,
-		Thereafter: 10,
-	}
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	const goroutines = 20
-	const msgsPer = 50
-	var wg sync.WaitGroup
-	for i := range goroutines {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := range msgsPer {
-				logger.Info(fmt.Sprintf("g%d m%d", id, j))
+			var wg sync.WaitGroup
+			for i := range tt.goroutines {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					if tt.withContext {
+						ctx := context.WithValue(context.Background(), probeIDKey{}, id)
+						_ = ctx
+						logger.InfoWith("concurrent msg", Int("id", id))
+						return
+					}
+					for j := range tt.messages {
+						logger.Info(fmt.Sprintf("goroutine %d message %d", id, j))
+					}
+				}(i)
 			}
-		}(i)
+			wg.Wait()
+
+			out := safeWriter.String()
+			if len(out) == 0 {
+				t.Fatal("concurrent logging should produce output")
+			}
+			if !strings.Contains(out, tt.wantSubstr) {
+				t.Errorf("output should contain %q, got %d bytes", tt.wantSubstr, len(out))
+			}
+
+			if tt.sampling == nil {
+				return
+			}
+			// shouldSample passes the first Initial calls, then 1 in Thereafter;
+			// Tick is unset (no counter reset), so every written entry is one line
+			// and the sampled count is bounded by Initial + ceil((total-Initial)/Thereafter).
+			total := tt.goroutines * tt.messages
+			maxSampled := tt.sampling.Initial + (total-tt.sampling.Initial+tt.sampling.Thereafter-1)/tt.sampling.Thereafter
+			sampled := strings.Count(out, "\n")
+			if sampled <= 0 {
+				t.Errorf("sampling row produced %d lines, want > 0", sampled)
+			}
+			if sampled > maxSampled {
+				t.Errorf("sampled %d lines exceeds budget %d (Initial=%d, Thereafter=%d, total=%d) — sampling not applied",
+					sampled, maxSampled, tt.sampling.Initial, tt.sampling.Thereafter, total)
+			}
+		})
 	}
-	wg.Wait()
 }
 
 // TestConcurrentAddRemoveWriter races AddWriter/log/RemoveWriter cycles; the
@@ -161,44 +175,6 @@ func TestConcurrentAddRemoveWriter(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-}
-
-// ============================================================================
-// CONCURRENT DEFAULT LOGGER ACCESS
-// ============================================================================
-
-// TestDefaultLoggerConcurrent races Default()/New()/SetDefault(); the
-// contract is Default() never returning nil and the final state consistent.
-func TestDefaultLoggerConcurrent(t *testing.T) {
-	var wg sync.WaitGroup
-	const goroutines = 100
-
-	for i := range goroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if logger := Default(); logger == nil {
-				t.Error("Default() should not return nil")
-			}
-		}()
-
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			logger, err := New(DefaultConfig())
-			if err != nil {
-				return
-			}
-			defer func() { _ = logger.Close() }() // best-effort cleanup
-			SetDefault(logger)
-		}(i)
-	}
-
-	wg.Wait()
-
-	if logger := Default(); logger == nil {
-		t.Error("Final Default() should not return nil")
-	}
 }
 
 // ============================================================================
@@ -241,44 +217,6 @@ func TestFilterGoroutineMonitoring(t *testing.T) {
 			t.Errorf("ActiveFilterGoroutines with idle filter = %d, want 0", count)
 		}
 	})
-}
-
-// ============================================================================
-// CONCURRENT LOGGING WITH CONTEXT
-// ============================================================================
-
-// TestConcurrentLoggingWithContext logs concurrently with per-goroutine
-// context values; the contract is output produced and no races.
-// probeIDKey avoids a built-in string key colliding across packages (SA1029).
-type probeIDKey struct{}
-
-func TestConcurrentLoggingWithContext(t *testing.T) {
-	safeWriter := &threadSafeWriter{w: &bytes.Buffer{}}
-	cfg := DefaultConfig()
-	cfg.Targets = []OutputTarget{CustomOutput(safeWriter)}
-	cfg.Level = LevelInfo
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	const goroutines = 50
-	var wg sync.WaitGroup
-	for i := range goroutines {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			ctx := context.WithValue(context.Background(), probeIDKey{}, id)
-			_ = ctx
-			logger.InfoWith("concurrent msg", Int("id", id))
-		}(i)
-	}
-	wg.Wait()
-
-	if safeWriter.String() == "" {
-		t.Error("Concurrent logging should produce output")
-	}
 }
 
 // Concurrency regression tests for the P-002 concurrency audit.
@@ -474,6 +412,42 @@ func TestMultiWriterCloseAddWriterRace(t *testing.T) {
 
 		if addErr == nil && !w.isClosed() {
 			t.Fatalf("iteration %d: AddWriter succeeded but the writer was never closed by Close", i)
+		}
+	}
+}
+
+// TestMultiWriterWriteAfterCloseNoFalseSuccess pins the AD-002 M1 fix: once
+// Close has returned, Write must not report success. With zero writers, only
+// Close's Swap(nil) can nil the writer list, so a success after Close returns
+// can only come from the stale nil-load window the fix guards.
+func TestMultiWriterWriteAfterCloseNoFalseSuccess(t *testing.T) {
+	for i := 0; i < 500; i++ {
+		mw := NewMultiWriter()
+		var closeDone atomic.Bool
+		var violation atomic.Bool
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p := []byte("x")
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := mw.Write(p); err == nil && closeDone.Load() {
+					violation.Store(true)
+				}
+			}
+		}()
+		_ = mw.Close()
+		closeDone.Store(true)
+		close(stop)
+		wg.Wait()
+		if violation.Load() {
+			t.Fatalf("Write reported success after Close completed (iteration %d)", i)
 		}
 	}
 }

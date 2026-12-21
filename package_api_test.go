@@ -28,22 +28,6 @@ func TestSetDefaultNilIsNoOp(t *testing.T) {
 	}
 }
 
-// TestPackageLevelIsLevelEnabled covers the package-level level predicate.
-func TestPackageLevelIsLevelEnabled(t *testing.T) {
-	oldDefault := Default()
-	defer SetDefault(oldDefault)
-
-	if err := SetLevel(LevelInfo); err != nil {
-		t.Fatalf("SetLevel(LevelInfo) error: %v", err)
-	}
-	if !IsLevelEnabled(LevelInfo) {
-		t.Error("IsLevelEnabled(LevelInfo) should be true at level Info")
-	}
-	if IsLevelEnabled(LevelDebug - 1) {
-		t.Error("IsLevelEnabled below LevelDebug should be false")
-	}
-}
-
 // TestPackageLevelFatalExit drives the package-level Fatal/Fatalf/FatalWith
 // wrappers through a default logger with a custom FatalHandler, so the full
 // FATAL pipeline (including the handler) runs without exiting the test
@@ -79,31 +63,6 @@ func TestPackageLevelFatalExit(t *testing.T) {
 				t.Errorf("%s did not invoke the FatalHandler", call.name)
 			}
 		})
-	}
-}
-
-// TestDefaultLoggerUsable verifies Default() returns a functional logger and
-// DefaultInitError() is nil in normal operation.
-func TestDefaultLoggerUsable(t *testing.T) {
-	if logger := Default(); logger == nil {
-		t.Fatal("Default() should return a logger")
-	}
-
-	var buf bytes.Buffer
-	testLogger, err := New(NewTestConfigWithBuffer(&buf))
-	if err != nil {
-		t.Fatalf("Failed to create test logger: %v", err)
-	}
-	defer func() { _ = testLogger.Close() }()
-	testLogger.Info("test message")
-
-	if !strings.Contains(buf.String(), "test message") {
-		t.Error("Test logger should log messages")
-	}
-
-	// Nil in normal operation; tolerated otherwise.
-	if initErr := DefaultInitError(); initErr != nil {
-		t.Logf("DefaultInitError returned: %v (may be expected in some environments)", initErr)
 	}
 }
 
@@ -527,23 +486,34 @@ func TestDebugVisualization(t *testing.T) {
 	}
 }
 
-// TestTypeConverterComplexTypes pins JSON visualization of slices, maps and
-// structs.
+// TestTypeConverterComplexTypes pins the JSON rendering of slices, maps and
+// structs per call — ConvertValue maps structs through a map[string]any, so
+// keys render in alphabetical order, not declaration order.
 func TestTypeConverterComplexTypes(t *testing.T) {
-	output := captureStdoutString(t, func() {
-		JSON([]int{1, 2, 3})
-		JSON(map[string]int{"one": 1, "two": 2})
+	type TestStruct struct {
+		Name string `json:"name"`
+		Age  int    `json:"age"`
+	}
 
-		type TestStruct struct {
-			Name string `json:"name"`
-			Age  int    `json:"age"`
-		}
-		JSON(TestStruct{Name: "John", Age: 30})
-	})
+	tests := []struct {
+		name     string
+		call     func()
+		contains []string
+	}{
+		{"slice", func() { JSON([]int{1, 2, 3}) }, []string{`[1,2,3]`}},
+		{"map", func() { JSON(map[string]int{"one": 1, "two": 2}) }, []string{`"one":1`, `"two":2`}},
+		{"struct", func() { JSON(TestStruct{Name: "John", Age: 30}) }, []string{`"name":"John"`, `"age":30`}},
+	}
 
-	// Should be valid JSON output
-	if !strings.Contains(output, "[") && !strings.Contains(output, "{") {
-		t.Error("Complex types should be converted to JSON")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output := captureStdoutString(t, tt.call)
+			for _, want := range tt.contains {
+				if !strings.Contains(output, want) {
+					t.Errorf("%s output = %q, want to contain %q", tt.name, output, want)
+				}
+			}
+		})
 	}
 }
 
@@ -551,53 +521,52 @@ func TestTypeConverterComplexTypes(t *testing.T) {
 // EXIT / EXITF (subprocess)
 // ============================================================================
 
-// TestExit drives the package-level Exit through a subprocess and pins
-// exit code 0 plus the flushed message.
-func TestExit(t *testing.T) {
-	if os.Getenv("TEST_EXIT") == "1" {
-		Exit("test exit message")
+// TestPackageLevelExitSubprocess drives the package-level Exit/Exitf through
+// a subprocess each: both write their message to stdout and call os.Exit(0),
+// so the real call happens only under the env-var guard in the child process.
+func TestPackageLevelExitSubprocess(t *testing.T) {
+	const verbEnv = "DD_TEST_EXIT_VERB"
+
+	tests := []struct {
+		name     string
+		verb     string
+		logCall  func()
+		expected string
+	}{
+		{"Exit", "exit", func() { Exit("test exit message") }, "test exit message"},
+		{"Exitf", "exitf", func() { Exitf("test %s message", "exitf") }, "test exitf message"},
+	}
+
+	// Subprocess mode: run the selected verb and let os.Exit end the process.
+	if verb := os.Getenv(verbEnv); verb != "" {
+		for _, tt := range tests {
+			if tt.verb == verb {
+				tt.logCall()
+				return
+			}
+		}
 		return
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=TestExit")
-	cmd.Env = append(os.Environ(), "TEST_EXIT=1")
-	output, err := cmd.CombinedOutput()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestPackageLevelExitSubprocess")
+			cmd.Env = append(os.Environ(), verbEnv+"="+tt.verb)
+			output, err := cmd.CombinedOutput()
 
-	// Exit should call os.Exit(0), which causes the process to exit with code 0
-	if e, ok := err.(*exec.ExitError); ok {
-		if e.ExitCode() != 0 {
-			t.Errorf("Exit should exit with code 0, got %d", e.ExitCode())
-		}
-	} else if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
+			// Exit/Exitf call os.Exit(0), so the subprocess exits with code 0.
+			if e, ok := err.(*exec.ExitError); ok {
+				if e.ExitCode() != 0 {
+					t.Errorf("%s should exit with code 0, got %d", tt.name, e.ExitCode())
+				}
+			} else if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+			}
 
-	if !strings.Contains(string(output), "test exit message") {
-		t.Errorf("Exit output should contain message, got: %s", string(output))
-	}
-}
-
-// TestExitf drives the package-level Exitf through a subprocess.
-func TestExitf(t *testing.T) {
-	if os.Getenv("TEST_EXITF") == "1" {
-		Exitf("test %s message", "exitf")
-		return
-	}
-
-	cmd := exec.Command(os.Args[0], "-test.run=TestExitf")
-	cmd.Env = append(os.Environ(), "TEST_EXITF=1")
-	output, err := cmd.CombinedOutput()
-
-	if e, ok := err.(*exec.ExitError); ok {
-		if e.ExitCode() != 0 {
-			t.Errorf("Exitf should exit with code 0, got %d", e.ExitCode())
-		}
-	} else if err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-
-	if !strings.Contains(string(output), "test exitf message") {
-		t.Errorf("Exitf output should contain formatted message, got: %s", string(output))
+			if !strings.Contains(string(output), tt.expected) {
+				t.Errorf("%s output should contain %q, got: %s", tt.name, tt.expected, string(output))
+			}
+		})
 	}
 }
 
@@ -1027,61 +996,7 @@ func TestProductionConfig(t *testing.T) {
 	}
 }
 
-func TestConfigLevelResolver(t *testing.T) {
-	// Default: no resolver installed.
-	base, err := New(NewTestConfigWithBuffer(&bytes.Buffer{}))
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	if base.GetLevelResolver() != nil {
-		t.Error("default config must not install a LevelResolver")
-	}
-	_ = base.Close() // best-effort cleanup
-
-	// A single-goroutine test: the resolver reads `level` synchronously
-	// from the logging call on the same goroutine.
-	var buf bytes.Buffer
-	level := LevelError
-	cfg := NewTestConfigWithBuffer(&buf)
-	cfg.Level = LevelDebug
-	cfg.LevelResolver = func(ctx context.Context) LogLevel { return level }
-
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	if got := logger.GetLevelResolver(); got == nil {
-		t.Fatal("GetLevelResolver() = nil, want the Config-configured resolver")
-	}
-	if logger.IsLevelEnabled(LevelInfo) {
-		t.Error("IsLevelEnabled(LevelInfo) = true, want false under an Error-level resolver")
-	}
-
-	logger.Info("resolver-dropped") // gated out by the resolver
-	logger.Error("resolver-kept")
-	out := buf.String()
-	if strings.Contains(out, "resolver-dropped") {
-		t.Error("Info message passed a resolver set to LevelError")
-	}
-	if !strings.Contains(out, "resolver-kept") {
-		t.Error("Error message was dropped by a resolver set to LevelError")
-	}
-
-	// The resolver is consulted dynamically.
-	level = LevelDebug
-	logger.Info("resolver-flip")
-	if !strings.Contains(buf.String(), "resolver-flip") {
-		t.Error("Info message was dropped after the resolver flipped to LevelDebug")
-	}
-
-	// Clone preserves the resolver (shared function value, like FatalHandler).
-	clone := cfg.Clone()
-	if clone.LevelResolver == nil {
-		t.Error("Clone() dropped LevelResolver")
-	}
-}
+// unique rows re-homed to TestLevelResolver (logger_test.go)
 
 func TestPackageLevelLifecycleMirror(t *testing.T) {
 	// Install a dedicated logger so the test never closes the process-wide

@@ -30,7 +30,9 @@ var standardStreams = struct {
 }
 
 // closeWriter safely closes a writer if it implements io.Closer.
-// Standard streams (os.Stdout, os.Stderr, os.Stdin) are never closed.
+// The standard streams captured at package init (the os.Stdout/os.Stderr/os.Stdin
+// of that moment) are never closed; a process that re-points os.Stdout later
+// (daemonizing) owns the protection of the new stream itself.
 // Uses cached stream pointers to avoid data races with tests that modify os.Stdout.
 // Returns the error from Close() if one occurs, nil otherwise.
 // A panic raised by the writer's Close method is recovered and returned as an error.
@@ -62,6 +64,28 @@ func safeClose(c io.Closer) (err error) {
 	return c.Close()
 }
 
+// flushAndCloseWriter flushes a Flusher writer, then closes a Closer writer,
+// joining both errors. Shared by Logger.closeWritersLocked and MultiWriter.Close
+// so the flush-before-close teardown discipline and its error wrapping exist in
+// one place and cannot drift apart.
+// Flush comes BEFORE close: a writer that implements Flusher but not io.Closer —
+// e.g. a bare *bufio.Writer registered via AddWriter — has no Close of its own
+// to flush through, and its buffered data would otherwise be silently lost at
+// teardown. The flush is redundant (and harmless) for writers whose Close
+// already flushes.
+func flushAndCloseWriter(w io.Writer) error {
+	var errs []error
+	if flusher, ok := w.(Flusher); ok {
+		if err := safeFlush(flusher); err != nil {
+			errs = append(errs, fmt.Errorf("failed to flush writer: %w", err))
+		}
+	}
+	if err := closeWriter(w); err != nil {
+		errs = append(errs, fmt.Errorf("failed to close writer: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
 // FileWriter provides thread-safe file writing with log rotation support.
 // It supports size-based rotation, compression, and age-based cleanup of old log files.
 type FileWriter struct {
@@ -70,11 +94,17 @@ type FileWriter struct {
 	maxAge     time.Duration
 	maxBackups int
 	compress   bool
+	doSync     bool
 
 	mu          sync.Mutex
 	file        *os.File
 	currentSize atomic.Int64
 	closed      atomic.Bool
+
+	// compressing tracks backup paths whose compression is in flight, so
+	// backup cleanup never deletes a file the compressor has not finished
+	// reading (keyed by backup path; values are struct{} placeholders).
+	compressing sync.Map
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -98,6 +128,9 @@ type FileWriterConfig struct {
 	MaxAge     time.Duration
 	MaxBackups int
 	Compress   bool
+	// Sync enables SyncOnWrite-style durability: fsync the file after each
+	// write and before rotation/close. Substantial throughput cost; off by default.
+	Sync bool
 }
 
 // DefaultFileWriterConfig returns FileWriterConfig with sensible defaults.
@@ -203,6 +236,7 @@ func newFileWriterWithConfig(path string, config FileWriterConfig) (*FileWriter,
 		maxAge:     effectiveConfig.MaxAge,
 		maxBackups: effectiveConfig.MaxBackups,
 		compress:   effectiveConfig.Compress,
+		doSync:     effectiveConfig.Sync,
 		ctx:        ctx,
 		cancel:     cancel,
 	}
@@ -218,8 +252,11 @@ func newFileWriterWithConfig(path string, config FileWriterConfig) (*FileWriter,
 		cancel()
 		return nil, fmt.Errorf("failed to open file %s: %w", securePath, err)
 	}
-	fw.file = file
-	fw.currentSize.Store(size)
+	if err := fw.setFile(file, size); err != nil {
+		_ = file.Close() // best-effort cleanup on error path
+		cancel()
+		return nil, err
+	}
 
 	if fw.maxAge > 0 && fw.maxBackups > 0 {
 		fw.wg.Add(1)
@@ -290,6 +327,11 @@ func applyFileWriterDefaults(config FileWriterConfig) FileWriterConfig {
 // fw.mu is not reentrant — or contend Logger.writersMu while a concurrent Logger.Close holds it,
 // waiting on fw.mu — either way a deadlock.
 func (fw *FileWriter) Write(p []byte) (int, error) {
+	if fw == nil {
+		// Nil-receiver tolerance: a typed-nil *FileWriter can pass AddWriter's
+		// untyped-nil check; fail the write instead of panicking per entry.
+		return 0, os.ErrClosed
+	}
 	if fw.closed.Load() {
 		return 0, os.ErrClosed
 	}
@@ -302,8 +344,23 @@ func (fw *FileWriter) Write(p []byte) (int, error) {
 	fw.mu.Lock()
 
 	if fw.file == nil {
-		fw.mu.Unlock()
-		return 0, os.ErrClosed
+		// The unlocked closed check above passed, but Close may have started
+		// since; a closed writer keeps the bare os.ErrClosed contract, while a
+		// nil file with closed == false is the dead rotation state below.
+		if fw.closed.Load() {
+			fw.mu.Unlock()
+			return 0, os.ErrClosed
+		}
+		// A rotation that failed to open the new file AND to rename the backup
+		// back leaves file == nil with the writer still open; attempt one
+		// recovery open of fw.path (the same hardened open used at construction)
+		// instead of reporting os.ErrClosed forever.
+		if err := fw.recoverFile(); err != nil {
+			fw.mu.Unlock()
+			// Still wrap os.ErrClosed so errors.Is keeps matching for existing
+			// callers, while the message names the failed recovery attempt.
+			return 0, fmt.Errorf("write without an open file (recovery attempted): %w: %w", os.ErrClosed, err)
+		}
 	}
 
 	rotated := false
@@ -319,6 +376,13 @@ func (fw *FileWriter) Write(p []byte) (int, error) {
 	// Count partial writes too: on err != nil with n > 0 those bytes ARE on disk,
 	// and skipping them made currentSize lag reality, delaying rotation.
 	fw.currentSize.Add(int64(n))
+
+	// Sync-on-write durability: propagate the fsync error like a write error.
+	if err == nil && fw.doSync {
+		if serr := fw.file.Sync(); serr != nil {
+			err = fmt.Errorf("sync after write: %w", serr)
+		}
+	}
 
 	// Snapshot the callback and path under the lock, fire after unlocking.
 	onRotate, rotatedPath := fw.onRotate, fw.path
@@ -338,11 +402,18 @@ func (fw *FileWriter) Write(p []byte) (int, error) {
 // A repeated Close returns nil (idempotent;
 // pinned by the double-close assertion in concurrency_test.go).
 func (fw *FileWriter) Close() error {
+	if fw == nil {
+		return nil // nothing to close, matching Logger/AuditLogger.Close
+	}
 	if !fw.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 
-	fw.cancel()
+	// Zero-value &FileWriter{} has no cancel function; guard so teardown of a
+	// mis-constructed writer returns cleanly instead of panicking.
+	if fw.cancel != nil {
+		fw.cancel()
+	}
 
 	// Hold mu across wg.Wait() so that no concurrent Write can enter rotate()
 	// (which calls wg.Add to launch a compress goroutine) after Wait returns.
@@ -357,11 +428,58 @@ func (fw *FileWriter) Close() error {
 	fw.wg.Wait()
 
 	if fw.file != nil {
-		err := fw.file.Close()
+		var errs []error
+		if fw.doSync {
+			if err := fw.file.Sync(); err != nil {
+				errs = append(errs, fmt.Errorf("sync on close: %w", err))
+			}
+		}
+		if err := fw.file.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		fw.file = nil
-		return err
+		return errors.Join(errs...)
 	}
 	return nil
+}
+
+// setFile installs an opened file handle and its size, syncing the file once
+// when Sync is enabled so a freshly created or reopened file is durable.
+// Called with fw.mu held.
+func (fw *FileWriter) setFile(file *os.File, size int64) error {
+	fw.file = file
+	fw.currentSize.Store(size)
+	if !fw.doSync {
+		return nil
+	}
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("sync file %s: %w", fw.path, err)
+	}
+	return nil
+}
+
+// recoverFile reopens fw.path through the same hardened open used at
+// construction, after a rotation failure left the writer without a handle.
+// Called with fw.mu held.
+func (fw *FileWriter) recoverFile() error {
+	file, size, err := internal.OpenFile(fw.path, ErrSymlinkNotAllowed, ErrHardlinkNotAllowed)
+	if err != nil {
+		return err
+	}
+	return fw.setFile(file, size)
+}
+
+// cleanupBackups runs backup retention, skipping in-flight compression targets:
+// a backup the compressor has not finished reading must survive index shifts.
+func (fw *FileWriter) cleanupBackups() {
+	internal.RotateBackupsWithSkip(fw.path, fw.maxBackups, fw.isCompressing)
+}
+
+// isCompressing reports whether path is a backup whose compression goroutine
+// has not finished yet.
+func (fw *FileWriter) isCompressing(path string) bool {
+	_, busy := fw.compressing.Load(path)
+	return busy
 }
 
 // SetOnRotateCallback sets a callback that is called after successful file rotation.
@@ -369,6 +487,9 @@ func (fw *FileWriter) Close() error {
 // The callback is stored under the writer mutex because rotate() reads it under the same mutex;
 // setting it without the lock would race active rotations.
 func (fw *FileWriter) SetOnRotateCallback(fn func(path string)) {
+	if fw == nil {
+		return
+	}
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 	fw.onRotate = fn
@@ -376,6 +497,14 @@ func (fw *FileWriter) SetOnRotateCallback(fn func(path string)) {
 
 func (fw *FileWriter) rotate() error {
 	if fw.file != nil {
+		// Sync-on-write durability: the live file must be fsynced before the
+		// close+rename, so a crash between rename and the next file sync
+		// cannot lose acknowledged bytes from the rotated-out file.
+		if fw.doSync {
+			if err := fw.file.Sync(); err != nil {
+				return fmt.Errorf("sync before rotation: %w", err)
+			}
+		}
 		// Close releases the handle whether or not it reports an error.
 		// Returning here with fw.file still set made every later rotation re-Close the dead handle —
 		// os.ErrClosed forever, a permanent write-failure loop. Nil the field first; on error,
@@ -398,8 +527,10 @@ func (fw *FileWriter) rotate() error {
 		if reopenErr != nil {
 			return fmt.Errorf("backup scan failed and cannot reopen file: scan=%w, reopen=%w", scanErr, reopenErr)
 		}
-		fw.file = file
-		fw.currentSize.Store(size)
+		if err := fw.setFile(file, size); err != nil {
+			_ = file.Close() // best-effort cleanup on error path
+			return fmt.Errorf("backup scan failed and reopened file could not be synced: scan=%w, sync=%w", scanErr, err)
+		}
 		return fmt.Errorf("backup scan failed (rotation deferred): %w", scanErr)
 	}
 	backupPath := internal.GetBackupPath(fw.path, nextIndex, false)
@@ -410,8 +541,10 @@ func (fw *FileWriter) rotate() error {
 		if reopenErr != nil {
 			return fmt.Errorf("rename to backup failed and cannot reopen file: rename=%w, reopen=%w", err, reopenErr)
 		}
-		fw.file = file
-		fw.currentSize.Store(size)
+		if syncErr := fw.setFile(file, size); syncErr != nil {
+			_ = file.Close() // best-effort cleanup on error path
+			return fmt.Errorf("rename to backup failed and reopened file could not be synced: rename=%w, sync=%w", err, syncErr)
+		}
 		return fmt.Errorf("rename to backup: %w", err)
 	}
 
@@ -431,19 +564,35 @@ func (fw *FileWriter) rotate() error {
 		if reopenErr != nil {
 			return fmt.Errorf("open new file failed, recovery succeeded but reopen failed: open=%w, reopen=%w", err, reopenErr)
 		}
-		fw.file = file
-		fw.currentSize.Store(size)
+		if syncErr := fw.setFile(file, size); syncErr != nil {
+			_ = file.Close() // best-effort cleanup on error path
+			return fmt.Errorf("open new file failed (recovered), reopened file could not be synced: open=%w, sync=%w", err, syncErr)
+		}
 		return fmt.Errorf("open new file failed (recovered): %w", err)
 	}
-	fw.file = file
-	fw.currentSize.Store(size)
+	if err := fw.setFile(file, size); err != nil {
+		_ = file.Close() // best-effort cleanup on error path
+		fw.file = nil    // dead state: the next Write attempts a recovery open
+		return fmt.Errorf("open new file could not be synced: %w", err)
+	}
 
-	// Only perform cleanup and compression after successful file open
-	internal.RotateBackups(fw.path, fw.maxBackups, fw.compress)
+	// Only perform cleanup and compression after successful file open.
+	// The compression target is registered BEFORE the goroutine spawns, so
+	// this and any concurrent cleanup skip it until compression finishes.
+	fw.cleanupBackups()
 
 	if fw.compress {
+		fw.compressing.Store(backupPath, struct{}{})
 		fw.wg.Add(1)
 		go fw.compressBackup(backupPath)
+	}
+
+	if fw.doSync {
+		// POSIX-only directory fsync: non-fatal to the completed rotation —
+		// the wrapped error reports partial durability without undoing anything.
+		if err := internal.SyncDir(filepath.Dir(fw.path)); err != nil {
+			return fmt.Errorf("sync directory after rotation: %w", err)
+		}
 	}
 
 	// The onRotate callback is NOT invoked here: rotate() runs under fw.mu,
@@ -452,6 +601,9 @@ func (fw *FileWriter) rotate() error {
 }
 
 func (fw *FileWriter) compressBackup(path string) {
+	// Registered by rotate() before this goroutine spawned; removed on every
+	// exit path (panics included) so backup cleanup always sees a current set.
+	defer fw.compressing.Delete(path)
 	defer fw.wg.Done()
 	// SEC-003: background goroutine with no caller that could recover a panic;
 	// a compression failure here must not crash the host process.
@@ -512,6 +664,10 @@ type BufferedWriter struct {
 	buf       []byte // grows to hold each write; threshold flushes stop at the last newline
 	flushSize int
 	flushTime time.Duration
+	// capacity is the configured BufferSize: the ceiling for data retained
+	// across failed flushes (see enforceRetentionCap).
+	capacity     int
+	droppedLines atomic.Uint64 // lines dropped once retention exceeded capacity
 
 	mu        sync.Mutex
 	ctx       context.Context
@@ -568,6 +724,7 @@ func newBufferedWriterWithConfig(w io.Writer, cfg BufferedWriterConfig) (*Buffer
 		buf:       make([]byte, 0, bufferSize),
 		flushSize: bufferSize / autoFlushThreshold,
 		flushTime: flushTime,
+		capacity:  bufferSize,
 		ctx:       ctx,
 		cancel:    cancel,
 		lastFlush: time.Now(),
@@ -585,12 +742,20 @@ func newBufferedWriterWithConfig(w io.Writer, cfg BufferedWriterConfig) (*Buffer
 // partial line stays buffered for the next write — or the whole buffer when it
 // contains no newline at all (bounded memory for non-line-oriented streams).
 func (bw *BufferedWriter) Write(p []byte) (int, error) {
+	if bw == nil {
+		return 0, os.ErrClosed
+	}
 	if bw.closed.Load() {
 		return 0, os.ErrClosed
 	}
 	pLen := len(p)
 	if pLen == 0 {
 		return 0, nil
+	}
+	// Zero-value &BufferedWriter{} has no destination; buffer into it would
+	// panic at flush time, so fail the write up front.
+	if bw.writer == nil {
+		return 0, ErrNilWriter
 	}
 
 	bw.mu.Lock()
@@ -609,11 +774,12 @@ func (bw *BufferedWriter) Write(p []byte) (int, error) {
 
 	if len(bw.buf) >= bw.flushSize {
 		if err := bw.flushAtThreshold(); err != nil {
-			// The attempted chunk was dropped (see flushPrefix); the loss is
-			// reported through this error and the writer stays usable,
-			// so one transient underlying error (brief ENOSPC, an antivirus
-			// lock) does not disable it — the underlying FileWriter recovers
-			// on its own next write.
+			// The buffered bytes are RETAINED for the next tick/threshold flush
+			// (see flushPrefix): earlier Write calls returned (pLen, nil) for
+			// them, so dropping would destroy acknowledged data on one transient
+			// underlying error (brief ENOSPC, an antivirus lock). The error
+			// reports the failed flush to this caller; lines are dropped only
+			// when persistent failures outgrow the retention cap (DroppedLines).
 			return pLen, fmt.Errorf("auto-flush failed: %w", err)
 		}
 	}
@@ -633,21 +799,52 @@ func (bw *BufferedWriter) flushAtThreshold() error {
 	return bw.flushPrefix(len(bw.buf))
 }
 
-// flushPrefix writes the first n buffered bytes to the underlying writer,
-// then compacts the remainder to the front of buf.
-// The chunk is dropped even on error: its loss is reported through the
-// returned error, and dropping keeps buffered memory bounded when the
-// underlying writer fails persistently (the bufio-based implementation
-// dropped everything via Reset).
+// flushPrefix writes the first n buffered bytes to the underlying writer.
+// On success the remainder is compacted and lastFlush advances.
+// On error nothing is compacted: the buffered bytes — including lines from
+// earlier Write calls that already reported success — are retained so the next
+// tick or threshold flush retries them. Retention is bounded by the configured
+// buffer size via enforceRetentionCap, which counts every line it drops.
 func (bw *BufferedWriter) flushPrefix(n int) error {
 	err := bw.writeChunk(bw.buf[:n])
-	rest := copy(bw.buf, bw.buf[n:])
-	bw.buf = bw.buf[:rest]
 	if err != nil {
+		bw.enforceRetentionCap()
 		return err
 	}
+	rest := copy(bw.buf, bw.buf[n:])
+	bw.buf = bw.buf[:rest]
 	bw.lastFlush = time.Now()
 	return nil
+}
+
+// enforceRetentionCap bounds data retained across failed flushes at the
+// configured buffer size, dropping whole OLDEST lines first (up to and
+// including their '\n') and counting each in droppedLines. Retained data with
+// no newline at all is truncated to the cap from the front and counts as one
+// dropped line. Called with bw.mu held.
+func (bw *BufferedWriter) enforceRetentionCap() {
+	for len(bw.buf) > bw.capacity {
+		if i := bytes.IndexByte(bw.buf, '\n'); i >= 0 {
+			bw.buf = bw.buf[i+1:]
+			bw.droppedLines.Add(1)
+			continue
+		}
+		bw.buf = bw.buf[len(bw.buf)-bw.capacity:]
+		bw.droppedLines.Add(1)
+		return
+	}
+}
+
+// DroppedLines reports how many buffered lines have been dropped because a
+// persistently failing underlying writer let retained data exceed the
+// configured buffer size. Lines whose Write call already returned success are
+// only ever dropped here — after the retention cap is exhausted — and every
+// drop is counted. A truncated newline-free remainder counts as one line.
+func (bw *BufferedWriter) DroppedLines() uint64 {
+	if bw == nil {
+		return 0
+	}
+	return bw.droppedLines.Load()
 }
 
 // writeChunk writes one buffered chunk to the underlying writer.
@@ -666,6 +863,9 @@ func (bw *BufferedWriter) writeChunk(chunk []byte) error {
 // callers that rotate the underlying file must not rely on Flush for
 // line integrity — the automatic threshold flushes are the line-boundary-safe path.
 func (bw *BufferedWriter) Flush() error {
+	if bw == nil {
+		return nil // nothing buffered anywhere
+	}
 	bw.mu.Lock()
 	defer bw.mu.Unlock()
 
@@ -679,6 +879,9 @@ func (bw *BufferedWriter) Flush() error {
 // Close flushes the buffer, stops the auto-flush goroutine, and closes the underlying io.Closer.
 // The returned error joins any flush error with any error from closing the underlying writer;
 // repeated calls after the first return nil.
+// A failed final flush retains the unflushed bytes under the same retention cap
+// as any other failed flush (DroppedLines counts what the cap drops); when
+// nothing is dropped, the returned flush error is the loss signal.
 func (bw *BufferedWriter) Close() error {
 	if bw == nil {
 		return nil
@@ -761,9 +964,11 @@ func (bw *BufferedWriter) autoFlushTick() (stop bool) {
 	}
 	if len(bw.buf) > 0 && time.Since(bw.lastFlush) >= bw.flushTime {
 		if err := bw.flushPrefix(len(bw.buf)); err != nil {
+			// lastFlush stays stale on failure, so the next tick retries the
+			// retained data after one interval instead of waiting a full extra
+			// one; flushPrefix advances it only on success.
 			fmt.Fprintf(os.Stderr, "dd: autoflush error: %v\n", err)
 		}
-		bw.lastFlush = time.Now()
 	}
 	return false
 }
@@ -854,6 +1059,9 @@ func NewMultiWriter(writers ...io.Writer) *MultiWriter {
 // closed writes must fail fast instead of being silently discarded,
 // even for writers that never implemented io.Closer (e.g. bytes.Buffer).
 func (mw *MultiWriter) Write(p []byte) (int, error) {
+	if mw == nil {
+		return 0, ErrNilMultiWriter
+	}
 	if mw.closed.Load() {
 		return 0, fmt.Errorf("cannot write to closed MultiWriter: %w", os.ErrClosed)
 	}
@@ -865,8 +1073,19 @@ func (mw *MultiWriter) Write(p []byte) (int, error) {
 
 	// Fast path: atomic load of writers pointer (lock-free read)
 	writersPtr := mw.writersPtr.Load()
-	if writersPtr == nil || len(*writersPtr) == 0 {
+	if writersPtr == nil {
+		// nil is stored only by Close (its Swap(nil) runs after the closed CAS),
+		// and atomics are sequentially consistent: observing nil implies the closed
+		// store is visible. Re-check and fail fast — reporting success here would
+		// drop the entry after every child writer has already been closed,
+		// exactly what this method's contract forbids.
+		if mw.closed.Load() {
+			return 0, fmt.Errorf("cannot write to closed MultiWriter: %w", os.ErrClosed)
+		}
 		return pLen, nil
+	}
+	if len(*writersPtr) == 0 {
+		return pLen, nil // empty list: nothing to write, success no-op
 	}
 
 	writers := *writersPtr
@@ -952,7 +1171,10 @@ func (mw *MultiWriter) AddWriter(w io.Writer) error {
 	if err := addToWriterList(&mw.writersPtr, w, true); err != nil {
 		if errors.Is(err, errWriterListClosed) {
 			// After Close swapped the list to nil, adds are rejected here.
-			return ErrNilWriter
+			// The doc contract promises an error wrapping os.ErrClosed —
+			// matching Write-after-Close on this type — not ErrNilWriter,
+			// which would wrongly claim the writer argument was nil.
+			return fmt.Errorf("cannot add writer to closed MultiWriter: %w", os.ErrClosed)
 		}
 		return err
 	}
@@ -1003,6 +1225,9 @@ func (mw *MultiWriter) Flush() error {
 // Close closes all registered writers that implement io.Closer, flushing Flusher writers first;
 // errors are joined and returned.
 func (mw *MultiWriter) Close() error {
+	if mw == nil {
+		return ErrNilMultiWriter
+	}
 	if !mw.closed.CompareAndSwap(false, true) {
 		return nil // Already closed
 	}
@@ -1022,18 +1247,7 @@ func (mw *MultiWriter) Close() error {
 
 	errs := make([]error, 0, len(writers))
 	for _, w := range writers {
-		// Flush BEFORE closing:
-		// a writer that implements Flusher but not io.Closer (e.g. a bare *bufio.Writer registered via AddWriter)
-		// has no Close of its own to flush through,
-		// and its buffered data would otherwise be silently lost at teardown —
-		// the same data-loss window Logger.closeWritersLocked guards against.
-		// Redundant (and harmless) for writers whose Close already flushes.
-		if flusher, ok := w.(Flusher); ok {
-			if err := safeFlush(flusher); err != nil {
-				errs = append(errs, fmt.Errorf("failed to flush writer: %w", err))
-			}
-		}
-		if err := closeWriter(w); err != nil {
+		if err := flushAndCloseWriter(w); err != nil {
 			errs = append(errs, err)
 		}
 	}

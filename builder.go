@@ -135,6 +135,7 @@ func (t OutputTarget) resolve() (io.Writer, error) {
 			MaxBackups: t.MaxBackups,
 			MaxAge:     t.MaxAge,
 			Compress:   t.Compress,
+			Sync:       t.Sync,
 		})
 	case OutputCustom:
 		if t.Writer == nil {
@@ -197,6 +198,21 @@ func (c Config) Validate() error {
 	if c.Audit != nil {
 		if err := c.Audit.Validate(); err != nil {
 			return fmt.Errorf("invalid audit config: %w", err)
+		}
+	}
+
+	// Validate JSON field-name uniqueness after default-filling: two members
+	// resolving to the same name emit duplicate JSON keys — strict consumers
+	// reject the line and lenient ones drop one of the values silently.
+	if c.JSON != nil {
+		names := internal.MergeWithDefaults(c.JSON.FieldNames)
+		values := []string{names.Timestamp, names.Level, names.Caller, names.Message, names.Fields}
+		seen := make(map[string]struct{}, len(values))
+		for _, n := range values {
+			if _, dup := seen[n]; dup {
+				return fmt.Errorf("%w: duplicate JSON field name %q", ErrConfigValidation, n)
+			}
+			seen[n] = struct{}{}
 		}
 	}
 

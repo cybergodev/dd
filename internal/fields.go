@@ -289,6 +289,17 @@ func formatFieldBytes(buf *bytes.Buffer, f Field) {
 	}
 }
 
+// appendUnicodeEscape writes the \uXXXX escape for the codepoint carried by a
+// complete 3-byte UTF-8 sequence (standard 3-byte decoding).
+func appendUnicodeEscape(buf *bytes.Buffer, b1, b2, b3 byte) {
+	cp := uint32(b1&0x0F)<<12 | uint32(b2&0x3F)<<6 | uint32(b3&0x3F)
+	buf.WriteString(`\u`)
+	buf.WriteByte(HexChars[cp>>12&0xF])
+	buf.WriteByte(HexChars[cp>>8&0xF])
+	buf.WriteByte(HexChars[cp>>4&0xF])
+	buf.WriteByte(HexChars[cp&0xF])
+}
+
 // formatStringValueBytes writes a string value with the text formatter's quoting rules.
 func formatStringValueBytes(buf *bytes.Buffer, val string) {
 	if NeedsQuoting(val) {
@@ -307,6 +318,16 @@ func formatStringValueBytes(buf *bytes.Buffer, val string) {
 				buf.WriteString("\\n")
 			case c == '\r':
 				buf.WriteString("\\r")
+			case (c == 0xE2 || c == 0xEF) && j+2 < len(val) &&
+				val[j+1]&0xC0 == 0x80 && val[j+2]&0xC0 == 0x80 &&
+				((c == 0xE2 && isUnicodeControlSequence(val[j+1], val[j+2])) ||
+					(c == 0xEF && val[j+1] == 0xBB && val[j+2] == 0xBF)):
+				// SECURITY: message-classified Unicode controls and BOM become
+				// visible \uXXXX escapes — same classification as SanitizeControlChars'
+				// message handling, preserving the codepoint for debugging while making
+				// it inert for line-splitting consumers (U+2028/U+2029) and display.
+				appendUnicodeEscape(buf, c, val[j+1], val[j+2])
+				j += 2
 			case (c < 0x20 && c != '\t') || c == 0x7f:
 				// SECURITY: remaining control bytes (incl. DEL) become visible \xNN escapes —
 				// inert for terminals and parsers, unlike raw bytes.
@@ -365,7 +386,9 @@ func formatFieldValueBytes(buf *bytes.Buffer, v any) {
 	case time.Duration:
 		buf.WriteString(val.String())
 	case time.Time:
-		buf.WriteString(val.Format(time.RFC3339))
+		// RFC3339Nano matches the JSON path (and time.Time's MarshalJSON):
+		// plain RFC3339 silently drops sub-second precision in text output.
+		buf.WriteString(val.Format(time.RFC3339Nano))
 	case nil:
 		buf.WriteString("<nil>")
 	default:
@@ -374,25 +397,64 @@ func formatFieldValueBytes(buf *bytes.Buffer, v any) {
 			if jsonData, err := SafeJSONMarshal(v); err == nil {
 				buf.Write(jsonData)
 			} else {
-				fmt.Fprint(buf, v)
+				buf.WriteString(SanitizeControlChars(fmt.Sprint(v)))
 			}
 		} else {
-			fmt.Fprint(buf, v)
+			// SECURITY: this branch renders user-controlled values (fmt.Stringer,
+			// error, and other non-complex types) via fmt. A newline or
+			// ANSI/Unicode control in the rendered text would forge log lines in
+			// text mode (JSON mode never reaches here — such values take the
+			// encoding/json path). The message sanitization policy applies.
+			buf.WriteString(SanitizeControlChars(fmt.Sprint(v)))
 		}
 	}
 }
 
+// needsQuotingTable classifies each byte for NeedsQuoting's fast-path scan:
+// one table load replaces the four-comparison branch chain per byte.
+// 0xE2/0xEF are marked as CANDIDATES only — a lone lead byte is ordinary
+// multibyte text (CJK punctuation, fullwidth forms); the sequence checks in
+// NeedsQuoting decide whether an actual message-classified control follows.
+var needsQuotingTable = func() (t [256]bool) {
+	for i := 0; i <= 0x20; i++ {
+		t[i] = true
+	}
+	t['"'] = true
+	t['\\'] = true
+	t[0x7f] = true // DEL: escape logic lives in the quoted branch
+	t[0xE2] = true // UTF-8 lead of U+2000-U+20FF (Unicode control candidates)
+	t[0xEF] = true // UTF-8 lead of U+FEFF (BOM candidate)
+	return t
+}()
+
 // NeedsQuoting checks if a string needs to be quoted in log output.
-// Strings containing spaces, special characters, or control characters need quoting.
+// Strings containing spaces, special characters, control characters,
+// or message-classified Unicode control sequences (U+2028/U+2029 line
+// separators, bidi marks, BOM) need quoting.
 func NeedsQuoting(s string) bool {
 	if len(s) == 0 {
 		return true
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		// SECURITY: 0x7f (DEL) is included so control bytes can never reach the unquoted path —
-		// the escape logic lives in the quoted branch.
-		if c <= ' ' || c == '"' || c == '\\' || c == 0x7f {
+		if !needsQuotingTable[c] {
+			continue
+		}
+		switch c {
+		case 0xE2:
+			// SECURITY: message-classified Unicode controls (the set
+			// SanitizeControlChars removes from messages) force quoting so the
+			// quoted branch renders them as visible \uXXXX escapes — a raw write
+			// would let U+2028/U+2029 forge lines in consumers that split on
+			// Unicode separators, and bidi marks spoof rendering.
+			if i+2 < len(s) && isUnicodeControlSequence(s[i+1], s[i+2]) {
+				return true
+			}
+		case 0xEF:
+			if i+2 < len(s) && s[i+1] == 0xBB && s[i+2] == 0xBF {
+				return true // BOM (U+FEFF)
+			}
+		default:
 			return true
 		}
 	}

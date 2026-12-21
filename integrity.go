@@ -119,6 +119,24 @@ var signDataPool = sync.Pool{
 	},
 }
 
+// maxSignDataBufferCap bounds the capacity of buffers kept in signDataPool.
+// One huge signed payload would otherwise park an equally large buffer in the
+// pool for the process lifetime — the same oversized-buffer gate every other
+// buffer pool in this package applies (contents are zeroed on the pooled path,
+// so this is memory retention, not a data-leak concern).
+const maxSignDataBufferCap = 64 * 1024
+
+// putSignDataBuffer zeroes a sign/verify payload buffer and returns it to the
+// pool unless it grew past maxSignDataBufferCap (oversized buffers are left
+// for GC, matching lineBufferPool's gate-first pattern).
+func putSignDataBuffer(data *bytes.Buffer) {
+	if data.Cap() > maxSignDataBufferCap {
+		return
+	}
+	data.Reset()
+	signDataPool.Put(data)
+}
+
 // signResultPool pools signResult structs to reduce allocations in the hot signing path.
 var signResultPool = sync.Pool{
 	New: func() any {
@@ -141,7 +159,8 @@ type IntegritySigner struct {
 // SECURITY: after the key is copied into the signer,
 // the caller's cfg.SecretKey bytes are zeroed so the key material exists in only one place.
 // The passed config therefore cannot be reused to create a second signer —
-// call IntegrityConfig.Clone() (or generate a fresh key) per signer.
+// clone it BEFORE the first NewIntegritySigner call (IntegrityConfig.Clone()),
+// one clone per signer; cloning after the fact yields an emptied key.
 //
 // Returns an error when SecretKey is shorter than 32 bytes or HashAlgorithm is unsupported.
 //
@@ -259,13 +278,14 @@ func putSignResult(result *signResult) {
 // Sign generates an HMAC signature for a log message.
 // The signature includes the message, timestamp, and sequence number (if configured).
 // Returns the signature string to append to the log entry.
+// A nil or zero-value signer (no NewIntegritySigner) returns the empty string.
 // Sign is thread-safe and can be called concurrently.
 //
 // Signature format: [SIG:timestamp:sequence:signature];
 // timestamp and sequence are included only if configured.
 func (s *IntegritySigner) Sign(message string) string {
-	if s == nil {
-		return ""
+	if s == nil || s.config == nil {
+		return "" // zero-value signer (no NewIntegritySigner): nothing to sign with
 	}
 
 	data := signDataPool.Get().(*bytes.Buffer)
@@ -278,8 +298,7 @@ func (s *IntegritySigner) Sign(message string) string {
 		for i := range b {
 			b[i] = 0
 		}
-		data.Reset()
-		signDataPool.Put(data)
+		putSignDataBuffer(data)
 	}()
 
 	result := s.signData(data)
@@ -303,9 +322,10 @@ func (s *IntegritySigner) Sign(message string) string {
 // use SignFields only when the verifier rebuilds the same payload.
 //
 // Signature format: same as Sign ([SIG:timestamp:sequence:signature]).
+// A nil or zero-value signer (no NewIntegritySigner) returns the empty string.
 func (s *IntegritySigner) SignFields(message string, fields []Field) string {
-	if s == nil {
-		return ""
+	if s == nil || s.config == nil {
+		return "" // zero-value signer (no NewIntegritySigner): nothing to sign with
 	}
 
 	data := signDataPool.Get().(*bytes.Buffer)
@@ -325,8 +345,7 @@ func (s *IntegritySigner) SignFields(message string, fields []Field) string {
 		for i := range b {
 			b[i] = 0
 		}
-		data.Reset()
-		signDataPool.Put(data)
+		putSignDataBuffer(data)
 	}()
 
 	result := s.signData(data)
@@ -349,12 +368,25 @@ type LogIntegrity struct {
 
 // Verify verifies the integrity of a log entry.
 // It validates that the signature matches the message, timestamp, and sequence (if configured).
-// A non-nil error is returned only when the signer itself is nil;
+// A non-nil error is returned when the signer itself is nil or was never initialized
+// (a zero-value IntegritySigner, not built by NewIntegritySigner);
 // an invalid signature yields Valid=false with a nil error.
 // Verify is thread-safe and can be called concurrently.
+//
+// TRUST BOUNDARY: only a bare end of line ("", "\n", "\r\n") may follow the
+// signature's closing bracket — content after it is never authenticated,
+// so any other trailing text marks the entry invalid.
+//
+// The signed payload is rebuilt from the timestamp/sequence strings embedded
+// IN the signature, so a line signed with fields the verifier's
+// IncludeTimestamp/IncludeSequence flags leave unset still verifies and vice
+// versa: the flags no longer influence validation.
 func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 	if s == nil {
 		return nil, fmt.Errorf("signer is nil")
+	}
+	if s.config == nil {
+		return nil, fmt.Errorf("signer is not initialized")
 	}
 
 	// Find signature prefix
@@ -379,6 +411,18 @@ func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 		return &LogIntegrity{
 			Valid:   false,
 			Message: entry,
+		}, nil
+	}
+
+	// Trailing content after the signature is attacker-controlled and never
+	// authenticated: audit lines end with Fprintln's "\n" (or "\r\n" in CRLF
+	// files), and anything else mirrors the bad-signature path below.
+	switch tail := entry[prefixEnd+sigEnd+1:]; tail {
+	case "", "\n", "\r\n":
+	default:
+		return &LogIntegrity{
+			Valid:   false,
+			Message: entry[:sigStart],
 		}, nil
 	}
 
@@ -408,11 +452,13 @@ func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 		}, nil
 	}
 
-	// Parse timestamp and sequence
+	// Parse timestamp and sequence from the signature itself, not the
+	// verifier's flags: a flag-gated parse silently rejected lines whose
+	// signature section carried that field (see Verify's godoc).
 	var timestamp time.Time
 	var sequence uint64
 
-	if s.config.IncludeTimestamp && timestampStr != "" {
+	if timestampStr != "" {
 		ts, err := strconv.ParseInt(timestampStr, 10, 64)
 		if err != nil {
 			return &LogIntegrity{
@@ -423,7 +469,7 @@ func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 		timestamp = time.Unix(0, ts)
 	}
 
-	if s.config.IncludeSequence && sequenceStr != "" {
+	if sequenceStr != "" {
 		seq, err := strconv.ParseUint(sequenceStr, 10, 64)
 		if err != nil {
 			return &LogIntegrity{
@@ -467,6 +513,8 @@ func (s *IntegritySigner) Verify(entry string) (*LogIntegrity, error) {
 
 // expectedSignature rebuilds the signed payload that Sign() would hash for message,
 // using the timestamp and sequence strings exactly as they appeared inside the signature.
+// The payload carries exactly the fields present in the signature (flag-independent,
+// mirroring Verify's parse), so verifier config cannot change the rebuild.
 // It returns the HMAC for that combination.
 // Shared by Verify and verifyLegacy so both stay in lock-step with signData's payload format.
 func (s *IntegritySigner) expectedSignature(message, timestampStr, sequenceStr string) []byte {
@@ -474,11 +522,11 @@ func (s *IntegritySigner) expectedSignature(message, timestampStr, sequenceStr s
 	data.Reset()
 	data.WriteString(message)
 
-	if s.config.IncludeTimestamp && timestampStr != "" {
+	if timestampStr != "" {
 		data.WriteString("|")
 		data.WriteString(timestampStr)
 	}
-	if s.config.IncludeSequence && sequenceStr != "" {
+	if sequenceStr != "" {
 		data.WriteString("|")
 		data.WriteString(sequenceStr)
 	}
@@ -489,8 +537,7 @@ func (s *IntegritySigner) expectedSignature(message, timestampStr, sequenceStr s
 		for i := range bufBytes {
 			bufBytes[i] = 0
 		}
-		data.Reset()
-		signDataPool.Put(data)
+		putSignDataBuffer(data)
 	}()
 
 	// Create a fresh hasher and recompute signature directly from buffer bytes
@@ -547,10 +594,29 @@ func (s *IntegritySigner) GetSequence() uint64 {
 }
 
 // ResetSequence resets the sequence counter to 0.
+// NOT safe to call concurrently with Sign/SignFields: it breaks the monotonic
+// sequence guarantee that replay detection relies on. Test and initialization
+// use only, with no signing in flight.
 func (s *IntegritySigner) ResetSequence() {
 	if s != nil {
 		s.sequence.Store(0)
 	}
+}
+
+// Zero zeroes the signer's secret key bytes and marks the signer uninitialized,
+// so subsequent Sign calls return "" and Verify returns the not-initialized
+// error, exactly like a zero-value signer. Intended for key rotation; NOT safe
+// to call concurrently with in-flight Sign/Verify operations. A second Zero is
+// a no-op; NewIntegritySigner behavior is unchanged.
+func (s *IntegritySigner) Zero() {
+	if s == nil {
+		return
+	}
+	for i := range s.secretKey {
+		s.secretKey[i] = 0
+	}
+	s.secretKey = nil
+	s.config = nil
 }
 
 // Clone creates a copy of the IntegrityConfig.
@@ -596,8 +662,9 @@ type IntegrityStats struct {
 }
 
 // Stats returns current integrity signer statistics.
+// A zero-value signer (no NewIntegritySigner) returns the zero IntegrityStats.
 func (s *IntegritySigner) Stats() IntegrityStats {
-	if s == nil {
+	if s == nil || s.config == nil {
 		return IntegrityStats{}
 	}
 

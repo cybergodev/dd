@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -228,6 +229,10 @@ type auditEncoder struct {
 	enc *json.Encoder
 }
 
+// maxAuditEncoderBufferCap bounds the capacity of buffers kept in
+// auditEncoderPool (see putSignDataBuffer for the retention rationale).
+const maxAuditEncoderBufferCap = 64 * 1024
+
 // AuditLogger logs security audit events asynchronously.
 // It uses a buffered channel for event processing to avoid blocking the hot path in the logger.
 type AuditLogger struct {
@@ -243,6 +248,11 @@ type AuditLogger struct {
 	// the worst failure mode for a security audit trail.
 	sendMu  sync.RWMutex
 	dropped atomic.Int64 // Count of dropped events due to full buffer
+	// writeFailures counts events whose final output write failed (after passing
+	// the buffer). Unlike drops, these are already counted in TotalEvents, so
+	// without this counter a persistently failing Output would show events as
+	// recorded while they never reached the audit destination.
+	writeFailures atomic.Int64
 
 	// Statistics
 	totalEvents atomic.Int64
@@ -295,9 +305,12 @@ func newAuditLoggerWithConfig(config AuditConfig) (*AuditLogger, error) {
 }
 
 // Log records an audit event asynchronously.
-// If the buffer is full, the event is dropped and the dropped counter is incremented.
+// If the buffer is full, the event is dropped and the dropped counter is
+// incremented; the drop is severity-blind — Critical events are not exempt.
 func (al *AuditLogger) Log(event AuditEvent) {
-	if al == nil || !al.config.Enabled {
+	// Zero-value &AuditLogger{} (config nil) is treated as disabled: the
+	// constructor is the only supported way to enable audit logging.
+	if al == nil || al.config == nil || !al.config.Enabled {
 		return
 	}
 
@@ -419,11 +432,14 @@ func (al *AuditLogger) processEvents() {
 // encoding the event, the optional IntegritySigner,
 // and the configured output can all fail in ways that panic,
 // and a panic here would take down the host process.
-// The offending event is dropped with a stderr note and processing continues with the next event.
+// The offending event is dropped with a stderr note and processing continues with the next event;
+// it was already counted in TotalEvents when accepted, so the recover path
+// increments writeFailures — the event never reached the output destination.
 func (al *AuditLogger) writeEventSafe(event AuditEvent) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(os.Stderr, "dd: audit event panic: %v\n", r)
+			al.writeFailures.Add(1)
 		}
 	}()
 	al.writeEvent(event)
@@ -444,6 +460,12 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 		pe := auditEncoderPool.Get().(*auditEncoder)
 		pe.buf.Reset()
 		defer func() {
+			// Oversized gate first (no zeroing, no retention): one huge audit
+			// event would otherwise park an equally large buffer in the pool for
+			// the process lifetime — the package-wide oversized-buffer gate.
+			if pe.buf.Cap() > maxAuditEncoderBufferCap {
+				return
+			}
 			b := pe.buf.Bytes()
 			for i := range b {
 				b[i] = 0
@@ -453,6 +475,7 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 		}()
 
 		if err := pe.enc.Encode(event); err != nil {
+			al.writeFailures.Add(1)
 			fmt.Fprintf(os.Stderr, "dd: failed to marshal audit event: %v\n", err)
 			return
 		}
@@ -467,8 +490,10 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 		// SECURITY: TEXT output passes user-influenced strings through SanitizeControlChars —
 		// a newline in Message would otherwise forge additional audit lines; the JSON branch escapes via its encoder.
 		if al.config.IncludeTimestamp {
+			// RFC3339Nano matches the JSON branch (time.Time marshals with
+			// sub-second precision), so both formats render one event identically.
 			output = fmt.Sprintf("[%s] %s: %s",
-				event.Timestamp.Format(time.RFC3339),
+				event.Timestamp.Format(time.RFC3339Nano),
 				event.Type,
 				internal.SanitizeControlChars(event.Message))
 		} else {
@@ -480,6 +505,24 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 		if event.Field != "" {
 			output += fmt.Sprintf(" field=%s", internal.SanitizeControlChars(event.Field))
 		}
+		// Severity and Metadata ride along so TEXT output carries the same forensic
+		// content as the JSON branch (which encodes the whole AuditEvent): without
+		// them a PATH_TRAVERSAL_ATTEMPT line loses both the severity gate and the
+		// attack path that exists only in Metadata. Keys are sorted so lines are
+		// deterministic (map range order is not).
+		output += fmt.Sprintf(" severity=%s", event.Severity.String())
+		if len(event.Metadata) > 0 {
+			keys := make([]string, 0, len(event.Metadata))
+			for k := range event.Metadata {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				output += fmt.Sprintf(" %s=%s",
+					internal.SanitizeControlChars(k),
+					internal.SanitizeControlChars(fmt.Sprint(event.Metadata[k])))
+			}
+		}
 	}
 
 	// Sign the event if integrity protection is configured
@@ -488,8 +531,12 @@ func (al *AuditLogger) writeEvent(event AuditEvent) {
 		output = output + " " + signature
 	}
 
-	// Best-effort audit output; write failure is not actionable for the caller.
-	_, _ = fmt.Fprintln(al.config.Output, output)
+	// Best-effort audit output; a write failure cannot be returned to the caller,
+	// but it is counted — WriteFailures in Stats() is the only signal that events
+	// TotalEvents already reports may be missing from the output destination.
+	if _, err := fmt.Fprintln(al.config.Output, output); err != nil {
+		al.writeFailures.Add(1)
+	}
 }
 
 // incrementTypeCount increments the count for an event type.
@@ -520,11 +567,15 @@ func (al *AuditLogger) incrementTypeCount(eventType AuditEventType) {
 
 // AuditStats holds audit logger statistics.
 type AuditStats struct {
-	TotalEvents int64                    // Total events logged
-	Dropped     int64                    // Events dropped due to full buffer
-	ByType      map[AuditEventType]int64 // Events by type
-	BufferSize  int                      // Configured buffer size
-	BufferUsage int                      // Current buffer usage
+	TotalEvents int64 // Total events logged
+	Dropped     int64 // Events dropped due to full buffer (severity-blind; Critical not exempt)
+	// WriteFailures counts events whose final output write failed. A persistently
+	// failing Output can leave TotalEvents reported but never written; this counter
+	// is the signal to monitor for that gap.
+	WriteFailures int64                    // Output write failures (event was accepted, write failed)
+	ByType        map[AuditEventType]int64 // Events by type
+	BufferSize    int                      // Configured buffer size
+	BufferUsage   int                      // Current buffer usage
 }
 
 // Stats returns current audit logger statistics.
@@ -533,12 +584,17 @@ func (al *AuditLogger) Stats() AuditStats {
 		return AuditStats{}
 	}
 
+	bufferSize := 0
+	if al.config != nil {
+		bufferSize = al.config.BufferSize
+	}
 	stats := AuditStats{
-		TotalEvents: al.totalEvents.Load(),
-		Dropped:     al.dropped.Load(),
-		BufferSize:  al.config.BufferSize,
-		BufferUsage: len(al.events),
-		ByType:      make(map[AuditEventType]int64),
+		TotalEvents:   al.totalEvents.Load(),
+		Dropped:       al.dropped.Load(),
+		WriteFailures: al.writeFailures.Load(),
+		BufferSize:    bufferSize,
+		BufferUsage:   len(al.events),
+		ByType:        make(map[AuditEventType]int64),
 	}
 
 	al.byType.Range(func(key, value any) bool {
@@ -553,8 +609,10 @@ func (al *AuditLogger) Stats() AuditStats {
 	return stats
 }
 
-// Close stops the audit logger and flushes remaining events,
-// then releases internal statistics maps to free memory.
+// Close stops the audit logger and flushes remaining events.
+// ByType statistics are retained after Close (the key space is bounded by the
+// event-type enum, so retaining it cannot grow unboundedly) to keep post-close
+// Stats coherent with the persisted TotalEvents/Dropped/WriteFailures counters.
 // It is safe to call more than once; the error return is always nil.
 func (al *AuditLogger) Close() error {
 	if al == nil {
@@ -571,18 +629,14 @@ func (al *AuditLogger) Close() error {
 	al.sendMu.Lock()
 	alreadyClosed := al.closed.Swap(true)
 	al.sendMu.Unlock()
-	if alreadyClosed {
+	// done == nil marks the zero-value logger: nothing was ever started, so
+	// there is no channel to close and no goroutine to wait for.
+	if alreadyClosed || al.done == nil {
 		return nil
 	}
 
 	close(al.done)
 	al.wg.Wait()
-
-	// Release statistics memory
-	al.byType.Range(func(key, _ any) bool {
-		al.byType.Delete(key)
-		return true
-	})
 
 	return nil
 }

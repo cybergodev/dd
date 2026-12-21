@@ -2,6 +2,7 @@ package dd
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"hash/maphash"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cybergodev/dd/internal"
 )
@@ -679,8 +681,25 @@ func (f *SensitiveDataFilter) clone() *SensitiveDataFilter {
 	return clone
 }
 
+// truncateAtRuneBoundary retreats cut to a UTF-8 rune start so a truncated
+// prefix never ends in a dangling multibyte sequence (the same discipline as
+// Logger.applySizeLimitBuffer). Byte-identical for ASCII and aligned cuts.
+func truncateAtRuneBoundary(input string, cut int) string {
+	for cut > 0 && cut < len(input) && !utf8.RuneStart(input[cut]) {
+		cut--
+	}
+	return input[:cut]
+}
+
 // Filter applies all registered patterns to the input string and returns the filtered result.
 // Sensitive data is replaced with [REDACTED]. Returns input unchanged if filter is nil or disabled.
+// Before scanning, hidden control bytes are normalized away (see internal.StripHiddenControls):
+// a null, zero-width, or ANSI byte inserted between a credential keyword and its value would
+// otherwise defeat the patterns' separator class and survive as a clean unredacted secret once
+// the render-time sanitizer deletes it. A no-match result returns the ORIGINAL input byte-for-byte,
+// so the filtered != input contract of callers stays an exact redaction signal; normalization
+// only shapes the text of a result that actually redacted something. Cache lookups and stores
+// are disabled for normalized inputs, so a stripped variant can never serve a different original.
 func (f *SensitiveDataFilter) Filter(input string) string {
 	if f == nil || !f.enabled.Load() || f.closed.Load() {
 		return input
@@ -691,10 +710,20 @@ func (f *SensitiveDataFilter) Filter(input string) string {
 		return input
 	}
 
+	original := input
+	inputWasNormalized := false
+	if normalized := internal.StripDeletedControls(input); normalized != input {
+		// The scan runs on normalized text; results built from it may only be
+		// returned when a redaction actually happened (see the no-match paths).
+		input = normalized
+		inputLen = len(input)
+		inputWasNormalized = true
+	}
+
 	// Fast path: atomic load of patterns pointer (lock-free read)
 	patternsPtr := f.patternsPtr.Load()
 	if patternsPtr == nil || len(*patternsPtr) == 0 {
-		return input
+		return original
 	}
 
 	// Track if input was truncated for cache decision
@@ -739,7 +768,6 @@ func (f *SensitiveDataFilter) Filter(input string) string {
 	startTime := time.Now()
 
 	patterns := *patternsPtr
-	timeout := f.timeout
 
 	// Handle truncation with boundary-aware sensitive data detection FIRST.
 	// This prevents sensitive data patterns that span the truncation boundary from being leaked,
@@ -780,20 +808,22 @@ func (f *SensitiveDataFilter) Filter(input string) string {
 				}
 			}
 			// Reconstruct: keep the non-boundary part + filtered boundary + truncation marker
-			input = input[:boundaryStart] + filteredBoundary + "... [TRUNCATED FOR SECURITY]"
+			input = truncateAtRuneBoundary(input, boundaryStart) + filteredBoundary + "... [TRUNCATED FOR SECURITY]"
 		} else {
 			// No sensitive data in boundary, safe to truncate directly
-			input = input[:f.maxInputLength] + "... [TRUNCATED FOR SECURITY]"
+			input = truncateAtRuneBoundary(input, f.maxInputLength) + "... [TRUNCATED FOR SECURITY]"
 		}
 
 		inputWasTruncated = true // Track for cache decision
 	}
 
-	// SECURITY: Disable caching when input was truncated
+	// SECURITY: Disable caching when input was truncated or hidden-control normalized.
 	// The content has changed,
-	// so caching with the new hash would pollute the cache with results for modified inputs.
+	// so caching with the new hash would pollute the cache with results for modified inputs
+	// (a stripped variant must never serve a different original — the no-match
+	// contract returns the caller's exact bytes).
 	// Also explicitly zero the hash to prevent accidental cache pollution.
-	if inputWasTruncated {
+	if inputWasTruncated || inputWasNormalized {
 		useCache = false
 		inputHash = 0 // SECURITY: Invalidate hash to prevent any cache access
 	}
@@ -817,8 +847,65 @@ func (f *SensitiveDataFilter) Filter(input string) string {
 		if useCache {
 			f.stageOrCacheResult(inputHash, input, input, startTime)
 		}
-		return input
+		// A truncated input must return the built truncation output, not the
+		// caller's original oversized text; only the unmodified original
+		// satisfies the byte-identity no-match contract.
+		if inputWasTruncated {
+			return input
+		}
+		return original
 	}
+
+	result, redactionCount := f.sweepPatterns(input)
+
+	// Update metrics
+	mshard := f.shardFor(inputHash)
+	mshard.filtered.Add(1)
+	if redactionCount > 0 {
+		f.totalRedactions.Add(redactionCount)
+	}
+	latencyNs := time.Since(startTime).Nanoseconds()
+	mshard.latencyNs.Add(latencyNs)
+
+	// Cache the result for small inputs (use pre-computed hash)
+	if useCache {
+		f.stageOrCacheResult(inputHash, input, result, startTime)
+	}
+
+	// Second-chance variant for normalized inputs: deletion REJOINS keyword and
+	// value when a hidden byte REPLACED the separator ("password\x00hunter2" ->
+	// "passwordhunter2"), which no pattern can match. One space-substituted
+	// sweep over the original closes that vector. Cost is paid only by inputs
+	// that actually carry hidden controls AND survived the first sweep unredacted.
+	if inputWasNormalized && redactionCount == 0 {
+		spacedSource := original
+		if f.maxInputLength > 0 && len(spacedSource) > f.maxInputLength {
+			spacedSource = truncateAtRuneBoundary(spacedSource, f.maxInputLength)
+		}
+		if spaced := internal.SpaceNeutralizedControls(spacedSource); spaced != input {
+			if f.couldContainSensitiveData(spaced) {
+				if r2, c2 := f.sweepPatterns(spaced); c2 > 0 {
+					return r2
+				}
+			}
+		}
+		return original
+	}
+
+	return result
+}
+
+// sweepPatterns runs the gated pattern loop over input and reports the redacted
+// result plus how many patterns changed it. Extracted from Filter so the
+// second-chance space-variant sweep reuses the identical gating and ordering.
+func (f *SensitiveDataFilter) sweepPatterns(input string) (result string, redactionCount int64) {
+	// Fast path: atomic load of patterns pointer (lock-free read)
+	patternsPtr := f.patternsPtr.Load()
+	if patternsPtr == nil || len(*patternsPtr) == 0 {
+		return input, 0
+	}
+	patterns := *patternsPtr
+	timeout := f.timeout
 
 	// Pattern gating: extract structural features once;
 	// skip patterns whose necessary conditions rule out a match before running any regex.
@@ -834,8 +921,7 @@ func (f *SensitiveDataFilter) Filter(input string) string {
 		features = internal.ScanMessageFeatures(input)
 	}
 
-	result := input
-	redactionCount := int64(0)
+	result = input
 	for i := range patterns {
 		if len(gates) > 0 && !gates[i].Allows(features) {
 			continue
@@ -852,22 +938,7 @@ func (f *SensitiveDataFilter) Filter(input string) string {
 			break
 		}
 	}
-
-	// Update metrics
-	mshard := f.shardFor(inputHash)
-	mshard.filtered.Add(1)
-	if redactionCount > 0 {
-		f.totalRedactions.Add(redactionCount)
-	}
-	latencyNs := time.Since(startTime).Nanoseconds()
-	mshard.latencyNs.Add(latencyNs)
-
-	// Cache the result for small inputs (use pre-computed hash)
-	if useCache {
-		f.stageOrCacheResult(inputHash, input, result, startTime)
-	}
-
-	return result
+	return result, redactionCount
 }
 
 // cacheInputMaxLen limits the maximum input string length for caching. SECURITY:
@@ -968,8 +1039,11 @@ func (f *SensitiveDataFilter) seenTable() *filterSeenTable {
 // so AddPattern/AddPatterns/ClearPatterns invalidate immediately instead of waiting out the TTL.
 //
 // Racing readers see either the old entry or nothing — both safe:
-// the old entry predates the mutation by at most the race window,
-// and inserts racing this sweep compute against the already-published new pattern set.
+// the old entry predates the mutation by at most the race window.
+// Residual window: a Filter call already in flight when the mutation lands
+// snapshots the OLD pattern set and may still insert its result, which then
+// serves until the TTL expires. The in-flight call returned old-set semantics
+// regardless, so the cache only extends that lifetime, it does not widen it.
 func (f *SensitiveDataFilter) invalidateCache() {
 	if table := f.slotsPtr.Load(); table != nil {
 		for i := range table {
@@ -1010,7 +1084,7 @@ func (f *SensitiveDataFilter) coarseNow() int64 {
 // These are the most common credential keywords that appear in sensitive data patterns.
 //
 // SECURITY: when a built-in keyword-gated pattern's value shape contains no other pre-gate signal,
-// meaning no digits, '@', "://", '+', API-key prefix, or >=16-char base64 run,
+// meaning no digits, '@', "://", API-key prefix, or >=16-char base64 run,
 // this list must stay a SUPERSET of every keyword the pattern can require.
 // The password/token patterns match digit-less values ("pwd: x"),
 // as do the swift/mrn/license/connection-string/biometric context patterns ("swift: DEUTDEFF",
@@ -1421,6 +1495,12 @@ func (f *SensitiveDataFilter) filterWithTimeout(input string, pattern *regexp.Re
 // A single bounded scan is acceptable,
 // because patterns are validated against catastrophic backtracking (ReDoS) at AddPattern time,
 // the same assumption the direct-process path relies on for smaller inputs.
+//
+// SECURITY: cancellation is fail-closed — it returns "[REDACTED]" for the WHOLE input.
+// The walk previously appended the unprocessed tail (input after the last completed match,
+// containing any matches beyond the cancellation probe) verbatim, silently publishing
+// unredacted sensitive data as a successful result. Fail-closed also matches the caller's
+// own timeout contract in filterWithTimeout, which redacts the whole message on deadline.
 func (f *SensitiveDataFilter) filterWithContext(ctx context.Context, input string, pattern *regexp.Regexp) string {
 	// Inputs at or below the threshold skip the match-walk setup.
 	if len(input) <= filterDirectProcessThreshold {
@@ -1452,11 +1532,12 @@ func (f *SensitiveDataFilter) filterWithContext(ctx context.Context, input strin
 
 		// Yield to cancellation periodically: huge inputs then respect the filter timeout;
 		// they never run unbounded to completion.
+		// SECURITY: fail closed — matches located but not yet rebuilt are never published;
+		// see the function's SECURITY note.
 		if i&0x3FF == 0x3FF {
 			select {
 			case <-ctx.Done():
-				b.WriteString(input[prev:])
-				return b.String()
+				return "[REDACTED]"
 			default:
 			}
 		}
@@ -1471,12 +1552,12 @@ func (f *SensitiveDataFilter) filterWithContext(ctx context.Context, input strin
 // so Done() can never already be fired here (inputs are also bounded by filterMediumInputThreshold,
 // well inside the base timeout).
 // It exists for future callers passing a longer-lived context: cancellation is then honored,
-// instead of filtering past it — note this returns the input UNFILTERED on cancellation,
-// unlike the large-input path which redacts the whole message.
+// instead of filtering past it. SECURITY: fail-closed like every other timeout path —
+// a canceled filter returns "[REDACTED]" for the whole input, never the unfiltered input.
 func (f *SensitiveDataFilter) replaceWithPatternWithContext(ctx context.Context, input string, pattern *regexp.Regexp) string {
 	select {
 	case <-ctx.Done():
-		return input
+		return "[REDACTED]"
 	default:
 	}
 	return f.replaceWithPattern(input, pattern)
@@ -1489,7 +1570,7 @@ func (f *SensitiveDataFilter) replaceWithPattern(input string, pattern *regexp.R
 	// When MatchString reports no match, the replacement would return input unchanged anyway,
 	// so the output is identical — this is purely an allocation/CPU win on the common non-matching path,
 	// i.e. most log traffic. On messages that merely "could contain" sensitive data,
-	// the replacement is the dominant allocation source: any message containing digits triggers all 67 patterns,
+	// the replacement is the dominant allocation source: any message containing digits triggers all 69 patterns,
 	// each allocating even when nothing matches.
 	if !pattern.MatchString(input) {
 		return input
@@ -1502,8 +1583,8 @@ func (f *SensitiveDataFilter) replaceWithPattern(input string, pattern *regexp.R
 
 // FilterFieldValue filters a single field value. If the key is sensitive,
 // the value is redacted regardless of its type (matching FilterValueRecursive);
-// otherwise string values go through the message-level pattern filter,
-// while non-string values are returned unchanged.
+// otherwise string values — plain or named string types — go through the
+// message-level pattern filter, while non-string values are returned unchanged.
 func (f *SensitiveDataFilter) FilterFieldValue(key string, value any) any {
 	if f == nil || !f.enabled.Load() {
 		return value
@@ -1515,12 +1596,15 @@ func (f *SensitiveDataFilter) FilterFieldValue(key string, value any) any {
 		return "[REDACTED]"
 	}
 
-	str, ok := value.(string)
-	if !ok {
-		return value
+	if str, ok := value.(string); ok {
+		return f.Filter(str)
+	}
+	// Named string types render as their underlying text, so they sweep the same way.
+	if rv := reflect.ValueOf(value); rv.IsValid() && rv.Kind() == reflect.String {
+		return f.Filter(rv.String())
 	}
 
-	return f.Filter(str)
+	return value
 }
 
 // FilterString filters a single string field value:
@@ -1542,12 +1626,19 @@ func (f *SensitiveDataFilter) FilterString(key, value string) string {
 
 // FilterValueRecursive recursively filters sensitive data from nested structures,
 // processing maps, slices, arrays, and structs.
+// Strings (plain and named), error/Stringer renderings, and []byte content
+// (raw text and base64 form) are all swept by the value patterns;
+// map keys are swept too, so a secret used as a key is redacted like a value.
 // A reference cycle is replaced with "[CIRCULAR_REFERENCE]".
 // The visited-set is not unwound on backtrack.
 // A DAG whose branches share one sub-value therefore gets the placeholder on its second visit.
 // (Fail-safe: the shared value never leaks, at the cost of degrading that branch.)
 // Maximum recursion depth is limited to maxRecursionDepth to prevent stack overflow.
-// Total elements are bounded to prevent resource exhaustion from large structures.
+// Total elements are bounded to prevent resource exhaustion from large structures:
+// a container wider than the remaining budget degrades whole ("[FILTER_LIMIT_EXCEEDED]")
+// instead of partially walking, which also avoids allocating for discarded elements.
+// Residual limits: bytes produced by a custom MarshalJSON/MarshalText that the
+// reflection walk cannot decompose, and top-level field keys, are not swept.
 func (f *SensitiveDataFilter) FilterValueRecursive(key string, value any) (result any) {
 	result, _ = f.filterValueRecursiveTracking(key, value)
 	return result
@@ -1579,20 +1670,33 @@ func (f *SensitiveDataFilter) filterValueRecursiveTracking(key string, value any
 	}
 
 	// SEC-003: Recover from panics in reflection-based recursive filtering.
-	// Return the original value on panic so logging continues without disruption.
+	// Logging continues without disruption. The fallback is fail-closed for
+	// sensitive keys: a panic after the key check must not hand back the raw
+	// value it was about to redact.
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(os.Stderr, "dd: recovered from panic in FilterValueRecursive: %v\n", r)
-			result, changed = value, false
+			if internal.IsSensitiveKey(key) {
+				result, changed = "[REDACTED]", true
+			} else {
+				result, changed = value, false
+			}
 		}
 	}()
 
 	// Get pooled visited map to reduce allocations
 	visited := visitedMapPool.Get().(map[uintptr]bool)
 	defer func() {
-		// Clear and return to pool
+		// Return to the pool only below the retention cap: Go maps never shrink,
+		// so one walk over a maxFilterElements-wide structure would otherwise park
+		// a pointer-set of that size in the pool for the process lifetime
+		// (the same oversized-buffer gate every other pool in this package applies).
+		const maxVisitedMapSize = 1024
+		retain := len(visited) <= maxVisitedMapSize
 		clear(visited)
-		visitedMapPool.Put(visited)
+		if retain {
+			visitedMapPool.Put(visited)
+		}
 	}()
 	remaining := maxFilterElements
 	return f.filterValueRecursiveInternal(key, value, visited, 0, &remaining)
@@ -1647,6 +1751,25 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 		if val.IsNil() {
 			return nil, false
 		}
+		// A pointer implementing error/Stringer renders through its method
+		// (errors.New yields *errorString, whose VALUE type implements neither),
+		// so sweep the rendering here — the dereference below loses the method set
+		// and would decompose the struct into its unexported fields instead.
+		if val.CanInterface() {
+			switch v := val.Interface().(type) {
+			case fmt.Stringer:
+				s := internal.SafeStringerString(v)
+				filtered := f.FilterString(key, s)
+				return filtered, filtered != s
+			case error:
+				if v != nil {
+					s := internal.SafeErrorString(v)
+					filtered := f.FilterString(key, s)
+					return filtered, filtered != s
+				}
+				return nil, false
+			}
+		}
 		ptr := val.Pointer()
 		if visited[ptr] {
 			return "[CIRCULAR_REFERENCE]", true
@@ -1663,6 +1786,23 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 		return f.filterValueRecursiveInternal(key, val.Elem().Interface(), visited, depth+1, remaining)
 	}
 
+	// Handle byte slices specially: rendering emits base64 (encoding/json's
+	// canonical form), so the raw bytes never touch a value pattern. Scan both
+	// the raw text and the base64 rendering; on detection the field degrades to
+	// the filtered string, consistent with the other string-rendering shapes.
+	if kind == reflect.Slice && val.Type().Elem().Kind() == reflect.Uint8 && val.CanInterface() {
+		if b, ok := val.Interface().([]byte); ok && len(b) > 0 {
+			if filtered := f.FilterString(key, string(b)); filtered != string(b) {
+				return filtered, true
+			}
+			encoded := base64.StdEncoding.EncodeToString(b)
+			if filtered := f.FilterString(key, encoded); filtered != encoded {
+				return filtered, true
+			}
+			return value, false
+		}
+	}
+
 	// Handle slices and arrays
 	if kind == reflect.Slice || kind == reflect.Array {
 		if val.Len() == 0 {
@@ -1670,6 +1810,12 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 				return []any{}, false
 			}
 			return value, false
+		}
+		// Preflight the element budget before allocating: a slice far wider
+		// than the remaining budget must not pay make() for elements that would
+		// only be replaced by the placeholder below.
+		if val.Len() > *remaining {
+			return "[FILTER_LIMIT_EXCEEDED]", true
 		}
 		// Check for circular reference in slice pointer
 		if kind == reflect.Slice {
@@ -1692,10 +1838,22 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 		return result, changed
 	}
 
+	// Handle named string types: they render as their underlying text in both
+	// output formats, and only the exact `string` type hit the branch above.
+	if kind == reflect.String {
+		s := val.String()
+		filtered := f.FilterString(key, s)
+		return filtered, filtered != s
+	}
+
 	// Handle maps
 	if kind == reflect.Map {
 		if val.IsNil() {
 			return nil, false
+		}
+		// Preflight the element budget before allocating, same as the slice path.
+		if val.Len() > *remaining {
+			return "[FILTER_LIMIT_EXCEEDED]", true
 		}
 		// Check for circular reference in map pointer
 		ptr := val.Pointer()
@@ -1707,6 +1865,13 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 		changed := false
 		for _, mapKey := range val.MapKeys() {
 			keyStr := internal.MapKeyToString(mapKey)
+			// The key itself is emitted verbatim as a JSON member name, so a
+			// secret used as a map key must be swept like any value. Clean keys
+			// return unchanged and cost only the pre-gate scan.
+			if ks := f.FilterString("", keyStr); ks != keyStr {
+				keyStr = ks
+				changed = true
+			}
 			mapValue := val.MapIndex(mapKey).Interface()
 			filtered, ch := f.filterValueRecursiveInternal(keyStr, mapValue, visited, depth+1, remaining)
 			result[keyStr] = filtered
@@ -1733,10 +1898,21 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 				// whose fallback returns the ENTIRE structure unfiltered (fail-open:
 				// even password-keyed fields would bypass redaction).
 				// The helper degrades to a placeholder instead.
-				return internal.SafeStringerString(v), false
+				//
+				// The rendered string is pattern-filtered like a plain string field:
+				// String()/Error() output can carry exactly the shapes the value
+				// patterns match (a DSN-bearing error, a Stringer config dump), and
+				// this fast path was the one value shape that skipped the sweep.
+				// changed mirrors the string branch (copy-on-write: an untouched
+				// rendering must not fire HookOnFilter/audit as a redaction).
+				s := internal.SafeStringerString(v)
+				filtered := f.FilterString(key, s)
+				return filtered, filtered != s
 			case error:
 				if v != nil {
-					return internal.SafeErrorString(v), false
+					s := internal.SafeErrorString(v)
+					filtered := f.FilterString(key, s)
+					return filtered, filtered != s
 				}
 				return nil, false
 			}
@@ -1749,8 +1925,9 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 			field := val.Field(i)
 			fieldType := typ.Field(i)
 
-			// Skip unexported fields
-			if !field.CanInterface() {
+			// Skip unexported fields and json-tag drop markers ("-," form),
+			// keeping walked output aligned with what encoding/json emits.
+			if !field.CanInterface() || internal.JSONFieldDropped(fieldType) {
 				continue
 			}
 
@@ -1761,6 +1938,17 @@ func (f *SensitiveDataFilter) filterValueRecursiveInternal(key string, value any
 			changed = changed || ch
 		}
 		return result, changed
+	}
+
+	// Non-container kinds reached here are named scalar types (int/float/bool/
+	// complex kind under a defined type). When they carry a String() method,
+	// rendering goes through it, so sweep that rendering like any other text.
+	if _, ok := value.(fmt.Stringer); ok {
+		if val.CanInterface() {
+			s := internal.SafeStringerString(value.(fmt.Stringer))
+			filtered := f.FilterString(key, s)
+			return filtered, filtered != s
+		}
 	}
 
 	// For other types, return as-is
@@ -1966,7 +2154,9 @@ func newBasicSensitiveDataFilter() *SensitiveDataFilter {
 // out-of-the-box protection for common sensitive data like passwords, API keys,
 // credit cards, and phone numbers.
 //
-// Recommended default for production use.
+// This is the same filter SecurityConfigForLevel(SecurityLevelBasic) selects:
+// a floor for production use, though SecurityLevelStandard (or higher) is
+// recommended where credentials beyond the basic set matter.
 // For development environments where performance is critical and data sensitivity is low,
 // consider using SecurityConfigForLevel(SecurityLevelDevelopment) instead.
 func DefaultSecurityConfig() *SecurityConfig {

@@ -85,9 +85,15 @@ type RateLimiter struct {
 
 // NewRateLimiter creates a new RateLimiter with the given configuration.
 // If config is nil, defaults are used.
+// The config is cloned before being stored: the limiter reads it on the hot
+// path, so a caller mutating their RateLimitConfig after construction must not
+// race those reads (Logger.SetSecurityConfig already clones; this makes the
+// guarantee local to the limiter).
 func NewRateLimiter(config *RateLimitConfig) *RateLimiter {
 	if config == nil {
 		config = DefaultRateLimitConfig()
+	} else {
+		config = config.Clone()
 	}
 
 	rl := &RateLimiter{
@@ -152,10 +158,25 @@ func (rl *RateLimiter) AllowMessage() bool {
 	}
 	// Over the per-second budget: try to spend a burst token.
 	if rl.tokens.Add(-1) < 0 {
-		rl.tokens.Add(1) // restore: no burst budget left
+		rl.restoreBurstToken()
 		return !rl.handleRateLimited()
 	}
 	return true
+}
+
+// restoreBurstToken returns one spent burst token, clamped at BurstSize.
+// The clamp closes the spend/reset race: a second-boundary reset (Store(BurstSize))
+// interleaving between the spend and this restore (spend to −1 → Store →
+// Add(1)) would otherwise leave BurstSize+1 tokens.
+func (rl *RateLimiter) restoreBurstToken() {
+	current := rl.tokens.Add(1)
+	for current > int64(rl.config.BurstSize) {
+		if rl.tokens.CompareAndSwap(current, current-1) {
+			current-- // clamped by one; recheck against the cap
+			continue
+		}
+		current = rl.tokens.Load()
+	}
 }
 
 // AllowBytes applies only the byte rate limit (byte count plus the byte token bucket)
@@ -174,7 +195,7 @@ func (rl *RateLimiter) AllowBytes(msgSize int) bool {
 	}
 	// Over the per-second byte budget: try to spend byte tokens.
 	if rl.byteTokens.Add(-int64(msgSize)) < 0 {
-		rl.byteTokens.Add(int64(msgSize))         // restore tokens
+		rl.restoreByteTokens(int64(msgSize))
 		subFloored(&rl.byteCount, int64(msgSize)) // don't count rejected bytes
 		// The message already passed AllowMessage, which incremented messageCount;
 		// since it is now rejected by the byte gate,
@@ -187,6 +208,22 @@ func (rl *RateLimiter) AllowBytes(msgSize int) bool {
 		return !rl.handleRateLimited()
 	}
 	return true
+}
+
+// restoreByteTokens returns spent byte tokens, clamped at MaxBytesPerSecond.
+// The same spend/reset race restoreBurstToken closes applies to the byte bucket:
+// a second-boundary reset (Store(MaxBytesPerSecond)) interleaving between the
+// spend and this restore would otherwise leave MaxBytesPerSecond+msgSize tokens.
+// The clamp steps straight to the cap — a single CAS instead of msgSize
+// single-token decrements.
+func (rl *RateLimiter) restoreByteTokens(n int64) {
+	current := rl.byteTokens.Add(n)
+	for current > rl.config.MaxBytesPerSecond {
+		if rl.byteTokens.CompareAndSwap(current, rl.config.MaxBytesPerSecond) {
+			return
+		}
+		current = rl.byteTokens.Load()
+	}
 }
 
 // decrementFloored decrements v by one, never below zero.
@@ -292,7 +329,10 @@ type RateLimitStats struct {
 
 // Stats returns current rate limiter statistics for monitoring.
 func (rl *RateLimiter) Stats() RateLimitStats {
-	if rl == nil {
+	// Same nil-config guard as AllowMessage/AllowBytes: only reachable for a
+	// zero-value RateLimiter today (NewRateLimiter always sets config), kept
+	// consistent so a future construction path cannot nil-panic here.
+	if rl == nil || rl.config == nil {
 		return RateLimitStats{}
 	}
 
@@ -309,8 +349,10 @@ func (rl *RateLimiter) Stats() RateLimitStats {
 }
 
 // Reset resets the rate limiter state.
+// Same nil-config guard as Stats: consistent with the gate methods so a future
+// construction path cannot nil-panic here.
 func (rl *RateLimiter) Reset() {
-	if rl == nil {
+	if rl == nil || rl.config == nil {
 		return
 	}
 

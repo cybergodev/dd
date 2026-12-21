@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -258,6 +259,94 @@ func TestHooksConfig(t *testing.T) {
 	}
 }
 
+// TestHookRegistryZeroValueAdd covers the lazy map initialization: a
+// zero-value &HookRegistry{} (hooks map nil) must accept Add and Trigger like
+// a registry from NewHookRegistry instead of panicking on the nil map.
+func TestHookRegistryZeroValueAdd(t *testing.T) {
+	registry := &HookRegistry{}
+
+	var called atomic.Int32
+	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
+		called.Add(1)
+		return nil
+	})
+	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
+		called.Add(1)
+		return nil
+	})
+
+	if got := registry.count(); got != 2 {
+		t.Errorf("count() after Add on zero-value registry = %d, want 2", got)
+	}
+
+	if err := registry.Trigger(context.Background(), HookBeforeLog, &HookContext{Event: HookBeforeLog}); err != nil {
+		t.Errorf("Trigger on zero-value registry error: %v", err)
+	}
+	if got := called.Load(); got != 2 {
+		t.Errorf("hooks called = %d, want 2", got)
+	}
+
+	// Reading an event with no hooks off the lazily created map stays nil-map safe.
+	if err := registry.Trigger(context.Background(), HookAfterLog, &HookContext{Event: HookAfterLog}); err != nil {
+		t.Errorf("Trigger for unregistered event error: %v", err)
+	}
+}
+
+// TestHookRegistryMultiErrorRun covers the second-error accumulation path:
+// with an ErrorHandler set, a second failing hook's error must still reach the
+// handler even though the first error is already retained as Trigger's return
+// value — all hooks run, and the first error is returned.
+func TestHookRegistryMultiErrorRun(t *testing.T) {
+	errFirst := errors.New("first hook failure")
+	errSecond := errors.New("second hook failure")
+	var recorded []error
+
+	registry := NewHookRegistry()
+	registry.SetErrorHandler(func(event HookEvent, hc *HookContext, err error) {
+		recorded = append(recorded, err)
+	})
+
+	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error { return errFirst })
+	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error { return errSecond })
+
+	got := registry.Trigger(context.Background(), HookBeforeLog, &HookContext{Event: HookBeforeLog})
+	if !errors.Is(got, errFirst) {
+		t.Errorf("Trigger error = %v, want the first hook's error %v", got, errFirst)
+	}
+
+	if len(recorded) != 2 {
+		t.Fatalf("handler received %d errors, want 2 (one per failing hook)", len(recorded))
+	}
+	if !errors.Is(recorded[0], errFirst) || !errors.Is(recorded[1], errSecond) {
+		t.Errorf("handler errors = [%v, %v], want [%v, %v]", recorded[0], recorded[1], errFirst, errSecond)
+	}
+}
+
+// TestNewHooksFromConfigErrorHandler covers the ErrorHandler wiring in
+// NewHooksFromConfig: a handler from HooksConfig must be installed on the
+// registry and fire when a hook from the same config fails.
+func TestNewHooksFromConfigErrorHandler(t *testing.T) {
+	hookErr := errors.New("hook failure from config")
+	var recorded []error
+
+	registry := NewHooksFromConfig(HooksConfig{
+		BeforeLog: []Hook{func(ctx context.Context, hc *HookContext) error { return hookErr }},
+		ErrorHandler: func(event HookEvent, hc *HookContext, err error) {
+			recorded = append(recorded, err)
+		},
+	})
+
+	if registry == nil {
+		t.Fatal("expected non-nil registry")
+	}
+	if err := registry.Trigger(context.Background(), HookBeforeLog, &HookContext{Event: HookBeforeLog}); !errors.Is(err, hookErr) {
+		t.Errorf("Trigger error = %v, want %v", err, hookErr)
+	}
+	if len(recorded) != 1 || !errors.Is(recorded[0], hookErr) {
+		t.Errorf("wired handler recorded %v, want [%v]", recorded, hookErr)
+	}
+}
+
 func TestHookRegistry_ConcurrentAccess(t *testing.T) {
 	registry := NewHookRegistry()
 
@@ -321,68 +410,63 @@ func TestHookRegistry_NilContext(t *testing.T) {
 	_ = err // We don't check the error as behavior with nil context may vary
 }
 
-func TestHookRegistry_PanicRecovery(t *testing.T) {
-	registry := NewHookRegistry()
-
-	// Add a hook that panics
-	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
-		panic("intentional test panic")
-	})
-
-	hookCtx := &HookContext{Event: HookBeforeLog}
-
-	// Trigger should not panic - it should recover and return an error
-	err := registry.Trigger(context.Background(), HookBeforeLog, hookCtx)
-
-	// Should return an error from the panic
-	if err == nil {
-		t.Error("expected error from panicked hook")
+// TestHookRegistryPanicRecovery pins panic recovery in Trigger with and
+// without an ErrorHandler: without one, execution stops at the panicking hook;
+// with one, the remaining hooks still run and the error reaches the handler.
+// The recovered error must identify the event ("hook panic for event
+// BeforeLog") and carry the panic value — not merely be non-empty.
+func TestHookRegistryPanicRecovery(t *testing.T) {
+	tests := []struct {
+		name           string
+		withHandler    bool
+		wantSecondHook bool
+	}{
+		{"stops without error handler", false, false},
+		{"continues with error handler", true, true},
 	}
 
-	// Verify error message contains panic info
-	if err != nil && err.Error() == "" {
-		t.Error("error message should not be empty")
-	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secondHookCalled := false
+			var recordedErrors []error
 
-func TestHookRegistry_PanicRecovery_ContinuesWithErrorHandler(t *testing.T) {
-	secondHookCalled := false
-	var recordedErrors []error
+			registry := NewHookRegistry()
+			if tt.withHandler {
+				registry.SetErrorHandler(func(event HookEvent, hc *HookContext, err error) {
+					recordedErrors = append(recordedErrors, err)
+				})
+			}
 
-	registry := NewHookRegistry()
-	registry.SetErrorHandler(func(event HookEvent, hc *HookContext, err error) {
-		recordedErrors = append(recordedErrors, err)
-	})
+			registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
+				panic("intentional test panic")
+			})
+			registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
+				secondHookCalled = true
+				return nil
+			})
 
-	// Add a hook that panics
-	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
-		panic("intentional test panic")
-	})
+			// Trigger must recover the panic and return it as an error.
+			err := registry.Trigger(context.Background(), HookBeforeLog, &HookContext{Event: HookBeforeLog})
+			if err == nil {
+				t.Fatal("expected error from panicked hook")
+			}
+			// Pin the recovery format: a hook panic renders as
+			// "hook panic for event <event>: <value>", distinct from a
+			// panicking error handler ("hook error handler panic for event ...").
+			for _, want := range []string{"hook panic for event BeforeLog", "intentional test panic"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("panic error %q should reference the panicking hook: want substring %q", err, want)
+				}
+			}
 
-	// Add a hook that should be called after the panic (because we have an error handler)
-	registry.Add(HookBeforeLog, func(ctx context.Context, hc *HookContext) error {
-		secondHookCalled = true
-		return nil
-	})
-
-	hookCtx := &HookContext{Event: HookBeforeLog}
-
-	// Trigger should not panic - it should recover and continue
-	err := registry.Trigger(context.Background(), HookBeforeLog, hookCtx)
-
-	// Should return an error from the panic
-	if err == nil {
-		t.Error("expected error from panicked hook")
-	}
-
-	// Error should have been recorded
-	if len(recordedErrors) != 1 {
-		t.Errorf("expected 1 recorded error, got %d", len(recordedErrors))
-	}
-
-	// Second hook should be called (because we have an error handler)
-	if !secondHookCalled {
-		t.Error("expected second hook to be called after panic recovery when error handler is set")
+			if secondHookCalled != tt.wantSecondHook {
+				t.Errorf("second hook called = %v, want %v (error handler set = %v)",
+					secondHookCalled, tt.wantSecondHook, tt.withHandler)
+			}
+			if tt.withHandler && len(recordedErrors) != 1 {
+				t.Errorf("expected 1 recorded error, got %d", len(recordedErrors))
+			}
+		})
 	}
 }
 
@@ -571,58 +655,40 @@ func TestExtractorRegistry_ConcurrentAccess(t *testing.T) {
 	}
 }
 
+// TestExtractorRegistry_PanicRecovery pins that Extract recovers extractor
+// panics and still returns the fields of the non-panicking extractors, with
+// one or several panicking extractors registered before them.
 func TestExtractorRegistry_PanicRecovery(t *testing.T) {
-	registry := newContextExtractorRegistry()
-
-	// Add an extractor that panics
-	registry.Add(func(ctx context.Context) []Field {
-		panic("intentional test panic")
-	})
-
-	// Add an extractor that should still be called
-	registry.Add(func(ctx context.Context) []Field {
-		return []Field{String("key1", "value1")}
-	})
-
-	ctx := context.Background()
-
-	// Extract should not panic - it should recover and continue
-	fields := registry.Extract(ctx)
-
-	// Should still get fields from the second extractor
-	if len(fields) != 1 {
-		t.Errorf("expected 1 field from non-panicking extractor, got %d", len(fields))
+	tests := []struct {
+		name           string
+		panickingCount int
+	}{
+		{"single panicking extractor", 1},
+		{"multiple panicking extractors", 2},
 	}
 
-	if fields[0].Key != "key1" || fields[0].Get() != "value1" {
-		t.Errorf("unexpected field: %v", fields[0])
-	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := newContextExtractorRegistry()
+			for i := 0; i < tt.panickingCount; i++ {
+				registry.Add(func(ctx context.Context) []Field {
+					panic(fmt.Sprintf("intentional test panic %d", i))
+				})
+			}
 
-func TestExtractorRegistry_MultiplePanics(t *testing.T) {
-	registry := newContextExtractorRegistry()
+			// The extractor after the panicking ones must still be called.
+			registry.Add(func(ctx context.Context) []Field {
+				return []Field{String("key1", "value1")}
+			})
 
-	// Add multiple extractors that panic
-	registry.Add(func(ctx context.Context) []Field {
-		panic("panic 1")
-	})
-	registry.Add(func(ctx context.Context) []Field {
-		panic("panic 2")
-	})
-
-	// Add a working extractor
-	registry.Add(func(ctx context.Context) []Field {
-		return []Field{String("success", "true")}
-	})
-
-	ctx := context.Background()
-
-	// Extract should not panic
-	fields := registry.Extract(ctx)
-
-	// Should still get fields from the working extractor
-	if len(fields) != 1 {
-		t.Errorf("expected 1 field, got %d", len(fields))
+			fields := registry.Extract(context.Background())
+			if len(fields) != 1 {
+				t.Fatalf("expected 1 field from the non-panicking extractor, got %d", len(fields))
+			}
+			if fields[0].Key != "key1" || fields[0].Get() != "value1" {
+				t.Errorf("unexpected field: %v", fields[0])
+			}
+		})
 	}
 }
 
@@ -728,13 +794,30 @@ func TestContextExtractor_RegistryIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("multiple extractors work together", func(t *testing.T) {
-		registry := newContextExtractorRegistry()
-		registry.Add(func(ctx context.Context) []Field { return []Field{String("first", "1")} })
-		registry.Add(func(ctx context.Context) []Field { return []Field{String("second", "2")} })
+	// Extractor registration must not disturb normal logging.
+	t.Run("logging still works with extractors registered", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := DefaultConfig()
+		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+		cfg.Level = LevelInfo
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		defer func() { _ = logger.Close() }() // best-effort cleanup
 
-		if fields := registry.Extract(context.Background()); len(fields) != 2 {
-			t.Errorf("Expected 2 fields, got %d", len(fields))
+		if err := logger.AddContextExtractor(func(ctx context.Context) []Field {
+			if traceID := ctx.Value("trace_id"); traceID != nil {
+				return []Field{String("trace_id", traceID.(string))}
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("AddContextExtractor error = %v", err)
+		}
+
+		logger.Info("after extractor")
+		if !strings.Contains(buf.String(), "after extractor") {
+			t.Error("logger should still produce output after adding an extractor")
 		}
 	})
 }
@@ -759,36 +842,5 @@ func TestHookRegistrySetErrorHandler(t *testing.T) {
 
 	if handlerCalled.Load() == 0 {
 		t.Error("Error handler should have been called")
-	}
-}
-
-// TestContextExtractorIntegration pins that adding an extractor does not
-// disturb normal logging.
-func TestContextExtractorIntegration(t *testing.T) {
-	var buf bytes.Buffer
-	cfg := DefaultConfig()
-	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-	cfg.Level = LevelInfo
-	cfg.Format = FormatJSON
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	// Add context extractor
-	if err := logger.AddContextExtractor(func(ctx context.Context) []Field {
-		if traceID := ctx.Value("trace_id"); traceID != nil {
-			return []Field{String("trace_id", traceID.(string))}
-		}
-		return nil
-	}); err != nil {
-		t.Errorf("AddContextExtractor error = %v", err)
-	}
-
-	// Logger should still work normally
-	logger.Info("after extractor")
-	if buf.Len() == 0 {
-		t.Error("Logger should still produce output after adding extractor")
 	}
 }

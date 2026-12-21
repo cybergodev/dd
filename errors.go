@@ -65,6 +65,9 @@ type LoggerError struct {
 
 // Error implements the error interface.
 func (e *LoggerError) Error() string {
+	if e == nil {
+		return "<nil LoggerError>"
+	}
 	if e.Cause != nil {
 		return fmt.Sprintf("[%s] %s: %v", e.Code, e.Message, e.Cause)
 	}
@@ -73,6 +76,9 @@ func (e *LoggerError) Error() string {
 
 // Unwrap returns the underlying cause for use with errors.Is() and errors.As().
 func (e *LoggerError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
 	return e.Cause
 }
 
@@ -112,6 +118,9 @@ var errorCodeToSentinel = map[string]error{
 
 // Is enables a LoggerError to match its corresponding sentinel error via errors.Is().
 func (e *LoggerError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
 	if sentinel, ok := errorCodeToSentinel[e.Code]; ok {
 		return target == sentinel
 	}

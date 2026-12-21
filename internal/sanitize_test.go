@@ -171,3 +171,121 @@ func TestSanitizeCombinedAttack(t *testing.T) {
 		})
 	}
 }
+
+// TestZeroSliceBoundaries pins the wipe helper used on release paths: a
+// non-empty slice is zeroed through its whole capacity and truncated, while
+// empty and nil slices stay untouched (no allocation, no nil-ness change).
+func TestZeroSliceBoundaries(t *testing.T) {
+	t.Run("non-empty slice is wiped and truncated", func(t *testing.T) {
+		b := []byte("secret")
+		zeroSlice(&b)
+		if len(b) != 0 {
+			t.Errorf("len = %d, want 0", len(b))
+		}
+		for i := 0; i < cap(b); i++ {
+			if b[:cap(b)][i] != 0 {
+				t.Errorf("byte %d not zeroed", i)
+			}
+		}
+	})
+
+	t.Run("empty and nil slices are no-ops", func(t *testing.T) {
+		empty := make([]byte, 0, 8)
+		zeroSlice(&empty)
+		if len(empty) != 0 || cap(empty) != 8 {
+			t.Errorf("empty: len = %d, cap = %d, want 0/8", len(empty), cap(empty))
+		}
+
+		var nilSlice []byte
+		zeroSlice(&nilSlice)
+		if nilSlice != nil {
+			t.Error("nil slice became non-nil")
+		}
+	})
+}
+
+// TestStripDeletedControls pins the deletion variant used before the
+// sensitive-data pattern scan: characters the render-time sanitizer deletes
+// outright vanish here too (rejoining a split keyword), \t\n\r pass through
+// (\s members), and other C0 controls collapse to a separator space.
+func TestStripDeletedControls(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"empty", "", ""},
+		{"clean passes through as-is", "hello world", "hello world"},
+		{"tab passes through", "a\tb", "a\tb"},
+		{"newline passes through", "a\nb", "a\nb"},
+		{"carriage return passes through", "a\rb", "a\rb"},
+		{"null removed", "pass\x00word", "password"},
+		{"del removed", "pass\x7fword", "password"},
+		{"ansi sequence removed", "pass\x1b[31mword", "password"},
+		{"bom removed", "pass\xef\xbb\xbfword", "password"},
+		{"zero-width space removed", "pass\xe2\x80\x8bword", "password"},
+		{"bidi override removed", "pass\xe2\x80\x8eword", "password"},
+		{"other control collapses to space", "pass\x01word", "pass word"},
+		{"invalid utf-8 lead passes through", "pass\xe2word", "pass\xe2word"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := StripDeletedControls(tt.input); got != tt.want {
+				t.Errorf("StripDeletedControls(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSpaceNeutralizedControls pins the space variant: every hidden control
+// unit becomes one separator space, so a hidden byte that REPLACED a separator
+// still yields a pattern-matchable keyword/value boundary.
+func TestSpaceNeutralizedControls(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"empty", "", ""},
+		{"clean passes through as-is", "hello world", "hello world"},
+		{"null becomes space", "password\x00hunter2", "password hunter2"},
+		{"del becomes space", "password\x7fhunter2", "password hunter2"},
+		{"ansi sequence becomes one space", "password\x1b[31mhunter2", "password hunter2"},
+		{"bom becomes space", "password\xef\xbb\xbfhunter2", "password hunter2"},
+		{"zero-width space becomes space", "password\xe2\x80\x8bhunter2", "password hunter2"},
+		{"other control becomes space", "password\x01hunter2", "password hunter2"},
+		{"adjacent controls collapse individually", "a\x00\x00b", "a  b"},
+		{"tabs and newlines pass through", "a\tb\nc\rd", "a\tb\nc\rd"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SpaceNeutralizedControls(tt.input); got != tt.want {
+				t.Errorf("SpaceNeutralizedControls(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestHasHiddenControls pins the fast boolean gate shared by both strip
+// variants; clean input must be cheap and exact.
+func TestHasHiddenControls(t *testing.T) {
+	hidden := []string{
+		"a\x00b", "a\x7fb", "a\x1bb", "a\x01b",
+		"a\xef\xbb\xbfb", "a\xe2\x80\x8bb", "a\xe2\x80\x8eb",
+	}
+	for _, s := range hidden {
+		if !HasHiddenControls(s) {
+			t.Errorf("HasHiddenControls(%q) = false, want true", s)
+		}
+	}
+	clean := []string{"", "plain", "a\tb\nc\rd", "héllo wörld", "\xe2\x82\xac"} // Euro sign is a clean E2 sequence
+	for _, s := range clean {
+		if HasHiddenControls(s) {
+			t.Errorf("HasHiddenControls(%q) = true, want false", s)
+		}
+	}
+	// A truncated lead at the end of the string cannot form a sequence.
+	if HasHiddenControls("tail\xe2") {
+		t.Error("truncated lead byte flagged as hidden control")
+	}
+}

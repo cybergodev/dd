@@ -117,113 +117,12 @@ func TestMergeFieldSlicesBoundary(t *testing.T) {
 // FIELD VALIDATION CONFIG
 // ============================================================================
 
-// TestFieldValidation pins FieldValidationConfig behavior end to end:
-// per-convention validators, empty/none/any modes, abbreviation whitelist,
-// stderr warning emission and runtime reconfiguration.
-func TestFieldValidation(t *testing.T) {
-	t.Run("naming convention validators", func(t *testing.T) {
-		tests := []struct {
-			convention FieldNamingConvention
-			valid      []string
-			invalid    []string
-		}{
-			{
-				convention: NamingConventionSnakeCase,
-				valid:      []string{"user_id", "first_name", "created_at", "id", "url"},
-				invalid:    []string{"userId", "UserID", "user-id", "user__id", "_user_id", "user_id_"},
-			},
-			{
-				convention: NamingConventionCamelCase,
-				valid:      []string{"userId", "firstName", "createdAt", "id", "url"},
-				invalid:    []string{"user_id", "UserID", "user-id", "user__id"},
-			},
-			{
-				convention: NamingConventionPascalCase,
-				valid:      []string{"UserId", "FirstName", "CreatedAt", "ID", "URL"},
-				invalid:    []string{"user_id", "userId", "user-id", "user__id"},
-			},
-			{
-				convention: NamingConventionKebabCase,
-				valid:      []string{"user-id", "first-name", "created-at", "id", "url"},
-				invalid:    []string{"userId", "user_id", "UserID", "user--id", "-user-id", "user-id-"},
-			},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.convention.String(), func(t *testing.T) {
-				config := &FieldValidationConfig{
-					Mode:                     FieldValidationWarn,
-					Convention:               tt.convention,
-					AllowCommonAbbreviations: true,
-				}
-
-				for _, key := range tt.valid {
-					if err := config.ValidateFieldKey(key); err != nil {
-						t.Errorf("Expected %q to be valid for %s, got error: %v", key, tt.convention, err)
-					}
-				}
-
-				for _, key := range tt.invalid {
-					// Skip common abbreviations
-					if isCommonAbbreviation(key) {
-						continue
-					}
-					if err := config.ValidateFieldKey(key); err == nil {
-						t.Errorf("Expected %q to be invalid for %s", key, tt.convention)
-					}
-				}
-			})
-		}
-	})
-
-	t.Run("empty key is always invalid", func(t *testing.T) {
-		config := &FieldValidationConfig{
-			Mode:       FieldValidationWarn,
-			Convention: NamingConventionSnakeCase,
-		}
-		if err := config.ValidateFieldKey(""); err == nil {
-			t.Error("Expected empty key to be invalid")
-		}
-	})
-
-	t.Run("none mode skips validation", func(t *testing.T) {
-		config := &FieldValidationConfig{
-			Mode:       FieldValidationNone,
-			Convention: NamingConventionSnakeCase,
-		}
-		for _, key := range []string{"userId", "user_id", "user-id", "UserID"} {
-			if err := config.ValidateFieldKey(key); err != nil {
-				t.Errorf("Expected %q to be valid when validation is disabled", key)
-			}
-		}
-	})
-
-	t.Run("any convention accepts all keys", func(t *testing.T) {
-		config := &FieldValidationConfig{
-			Mode:       FieldValidationWarn,
-			Convention: NamingConventionAny,
-		}
-		for _, key := range []string{"userId", "user_id", "user-id", "UserID"} {
-			if err := config.ValidateFieldKey(key); err != nil {
-				t.Errorf("Expected %q to be valid with any convention", key)
-			}
-		}
-	})
-
-	t.Run("common abbreviations allowed", func(t *testing.T) {
-		config := &FieldValidationConfig{
-			Mode:                     FieldValidationStrict,
-			Convention:               NamingConventionSnakeCase,
-			AllowCommonAbbreviations: true,
-		}
-		for _, key := range []string{"id", "ID", "url", "URL", "api", "API", "user_id", "request_url"} {
-			if err := config.ValidateFieldKey(key); err != nil {
-				t.Errorf("Expected common abbreviation %q to be valid", key)
-			}
-		}
-	})
-
-	t.Run("validation with logger", func(t *testing.T) {
+// TestFieldValidationRuntime pins the logger-driven validation paths: Warn
+// mode emits a stderr warning while still logging the offending field, and
+// SetFieldValidation can be reconfigured (and cleared) at runtime. Pure
+// ValidateFieldKey rows live in TestValidateFieldKeyTable.
+func TestFieldValidationRuntime(t *testing.T) {
+	t.Run("warn mode emits warning but logs field", func(t *testing.T) {
 		// Capture stderr
 		oldStderr := os.Stderr
 		r, w, _ := os.Pipe()
@@ -363,8 +262,14 @@ func TestFieldValidationConfigDefaults(t *testing.T) {
 // VALIDATE FIELD KEY
 // ============================================================================
 
-// TestValidateFieldKey pins the top-level ValidateFieldKey guards.
-func TestValidateFieldKey(t *testing.T) {
+// TestValidateFieldKeyTable pins ValidateFieldKey across every mode,
+// convention, abbreviation toggle and security toggle (merged from the
+// former TestFieldValidation non-logger subtests, TestValidateFieldKey,
+// TestValidateFieldKey_Conventions, TestValidateFieldKey_AbbreviationToggle,
+// TestValidateFieldKey_AnyConvention and
+// TestValidateFieldKey_SecurityValidation). Logger-driven paths live in
+// TestFieldValidationRuntime.
+func TestValidateFieldKeyTable(t *testing.T) {
 	t.Run("nil config returns nil", func(t *testing.T) {
 		var cfg *FieldValidationConfig
 		if err := cfg.ValidateFieldKey("any_key"); err != nil {
@@ -372,107 +277,126 @@ func TestValidateFieldKey(t *testing.T) {
 		}
 	})
 
-	t.Run("FieldValidationNone returns nil", func(t *testing.T) {
-		if err := DefaultFieldValidationConfig().ValidateFieldKey("any_key"); err != nil {
-			t.Errorf("Expected nil error for FieldValidationNone, got: %v", err)
-		}
-	})
-
-	t.Run("empty key returns error", func(t *testing.T) {
-		err := StrictSnakeCaseConfig().ValidateFieldKey("")
-		if err == nil {
-			t.Fatal("Expected error for empty key")
-		}
-		if !strings.Contains(err.Error(), "empty") {
-			t.Errorf("Expected error to mention 'empty', got: %v", err)
-		}
-	})
-}
-
-// TestValidateFieldKey_Conventions covers strict validation per naming
-// convention, including the abbreviation-whitelist bypass rules.
-func TestValidateFieldKey_Conventions(t *testing.T) {
 	type keyCase struct {
-		key       string
-		shouldErr bool
+		mode           FieldValidationMode
+		convention     FieldNamingConvention
+		allowAbbrev    bool
+		enableSecurity bool
+		key            string
+		wantErr        bool
+		wantErrContain string // required substring of the error, when wantErr
 	}
 
-	cases := []struct {
-		name string
-		cfg  *FieldValidationConfig
-		keys []keyCase
-	}{
-		{"snake_case", StrictSnakeCaseConfig(), []keyCase{
-			{"user_id", false},
-			{"first_name", false},
-			{"created_at", false},
-			{"user_id_123", false},
-			{"UserID", true},   // uppercase not allowed
-			{"userId", true},   // camelCase not allowed
-			{"user-id", true},  // hyphen not allowed
-			{"_user_id", true}, // abbreviation whitelist must not override the leading-separator rule
-			{"user_id_", true}, // trailing underscore not allowed
-			{"user__id", true}, // abbreviation whitelist must not override the consecutive-separator rule
-			{"123_user", true}, // leading digit not allowed
-			{"", true},         // empty not allowed
-		}},
-		{"camelCase", StrictCamelCaseConfig(), []keyCase{
-			{"userId", false},
-			{"firstName", false},
-			{"createdAt", false},
-			{"userID123", false},
-			{"user_id", false}, // allowed due to _id suffix being a common abbreviation
-			{"UserId", true},   // PascalCase not allowed (must start lowercase)
-			{"user-id", true},  // hyphen not allowed
-			{"123user", true},  // leading digit not allowed in camelCase
-			{"", true},         // empty not allowed
-		}},
-		{"PascalCase", &FieldValidationConfig{
-			Mode:                     FieldValidationStrict,
-			Convention:               NamingConventionPascalCase,
-			AllowCommonAbbreviations: false,
-			EnableSecurityValidation: false,
-		}, []keyCase{
-			{"UserId", false},
-			{"FirstName", false},
-			{"CreatedAt", false},
-			{"UserID123", false},
-			{"userId", true},  // must start uppercase
-			{"user_id", true}, // underscore not allowed
-			{"User-Id", true}, // hyphen not allowed
-			{"", true},        // empty not allowed
-		}},
-		{"kebab-case", &FieldValidationConfig{
-			Mode:                     FieldValidationStrict,
-			Convention:               NamingConventionKebabCase,
-			AllowCommonAbbreviations: false,
-			EnableSecurityValidation: false,
-		}, []keyCase{
-			{"user-id", false},
-			{"first-name", false},
-			{"created-at", false},
-			{"user-id-123", false},
-			{"UserID", true},   // uppercase not allowed
-			{"userId", true},   // camelCase not allowed
-			{"user_id", true},  // underscore not allowed
-			{"-user-id", true}, // leading hyphen not allowed
-			{"user-id-", true}, // trailing hyphen not allowed
-			{"user--id", true}, // consecutive hyphens not allowed
-			{"123-user", true}, // leading digit not allowed
-			{"", true},         // empty not allowed
-		}},
+	var tests []keyCase
+	add := func(mode FieldValidationMode, conv FieldNamingConvention, abbrev, security, wantErr bool, keys ...string) {
+		for _, key := range keys {
+			tests = append(tests, keyCase{
+				mode: mode, convention: conv,
+				allowAbbrev: abbrev, enableSecurity: security,
+				key: key, wantErr: wantErr,
+			})
+		}
+	}
+	addOne := func(mode FieldValidationMode, conv FieldNamingConvention, abbrev, security bool, key string, wantErr bool, contain string) {
+		tests = append(tests, keyCase{
+			mode: mode, convention: conv,
+			allowAbbrev: abbrev, enableSecurity: security,
+			key: key, wantErr: wantErr, wantErrContain: contain,
+		})
 	}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			for _, k := range c.keys {
-				err := c.cfg.ValidateFieldKey(k.key)
-				switch {
-				case k.shouldErr && err == nil:
-					t.Errorf("Expected error for key %q", k.key)
-				case !k.shouldErr && err != nil:
-					t.Errorf("Unexpected error for key %q: %v", k.key, err)
-				}
+	// Warn mode: convention mismatches are still reported by ValidateFieldKey;
+	// only the log call treats them as warnings. Abbreviation whitelist on.
+	add(FieldValidationWarn, NamingConventionSnakeCase, true, false, false,
+		"user_id", "first_name", "created_at", "id", "url")
+	add(FieldValidationWarn, NamingConventionSnakeCase, true, false, true,
+		"userId", "UserID", "user-id", "user__id", "_user_id", "user_id_")
+	add(FieldValidationWarn, NamingConventionCamelCase, true, false, false,
+		"userId", "firstName", "createdAt", "id", "url")
+	add(FieldValidationWarn, NamingConventionCamelCase, true, false, true,
+		"UserID", "user-id", "user__id")
+	// The _id suffix whitelist bypasses the convention check in every convention.
+	add(FieldValidationWarn, NamingConventionCamelCase, true, false, false, "user_id")
+	add(FieldValidationWarn, NamingConventionPascalCase, true, false, false,
+		"UserId", "FirstName", "CreatedAt", "ID", "URL", "user_id")
+	add(FieldValidationWarn, NamingConventionPascalCase, true, false, true,
+		"userId", "user-id", "user__id")
+	add(FieldValidationWarn, NamingConventionKebabCase, true, false, false,
+		"user-id", "first-name", "created-at", "id", "url", "user_id")
+	add(FieldValidationWarn, NamingConventionKebabCase, true, false, true,
+		"userId", "UserID", "user--id", "-user-id", "user-id-")
+	addOne(FieldValidationWarn, NamingConventionSnakeCase, true, false, "", true, "empty")
+
+	// None mode short-circuits everything.
+	add(FieldValidationNone, NamingConventionSnakeCase, false, false, false,
+		"userId", "user_id", "user-id", "UserID")
+	add(FieldValidationNone, NamingConventionAny, true, true, false, "any_key") // DefaultFieldValidationConfig values
+
+	// Any convention skips the convention check entirely.
+	add(FieldValidationWarn, NamingConventionAny, false, false, false,
+		"userId", "user_id", "user-id", "UserID")
+	add(FieldValidationStrict, NamingConventionAny, false, false, false,
+		"user_id", "userId", "UserId", "user-id", "ID", "URL")
+
+	// Strict snake_case with the abbreviation whitelist on (StrictSnakeCaseConfig values).
+	add(FieldValidationStrict, NamingConventionSnakeCase, true, true, false,
+		"id", "ID", "url", "URL", "api", "API", "http", "user_id", "request_url",
+		"first_name", "created_at", "user_id_123")
+	add(FieldValidationStrict, NamingConventionSnakeCase, true, true, true,
+		"UserID", "userId", "user-id", "_user_id", "user_id_", "user__id", "123_user")
+	addOne(FieldValidationStrict, NamingConventionSnakeCase, true, true, "", true, "empty")
+	// SECURITY: the whitelist must relax nothing — a suffix match whose prefix
+	// breaks the delimiter rules (empty/leading/trailing/consecutive
+	// separators, wrong separator) stays rejected (field_validation.go).
+	add(FieldValidationStrict, NamingConventionSnakeCase, true, true, true,
+		"user__url", "bad-url_id")
+
+	// Strict camelCase with the abbreviation whitelist on (StrictCamelCaseConfig values).
+	add(FieldValidationStrict, NamingConventionCamelCase, true, true, false,
+		"userId", "firstName", "createdAt", "userID123", "user_id")
+	add(FieldValidationStrict, NamingConventionCamelCase, true, true, true,
+		"UserId", "user-id", "123user")
+	addOne(FieldValidationStrict, NamingConventionCamelCase, true, true, "", true, "empty")
+
+	// Strict PascalCase / kebab-case with the whitelist and security off.
+	add(FieldValidationStrict, NamingConventionPascalCase, false, false, false,
+		"UserId", "FirstName", "CreatedAt", "UserID123")
+	add(FieldValidationStrict, NamingConventionPascalCase, false, false, true,
+		"userId", "user_id", "User-Id")
+	addOne(FieldValidationStrict, NamingConventionPascalCase, false, false, "", true, "empty")
+	add(FieldValidationStrict, NamingConventionKebabCase, false, false, false,
+		"user-id", "first-name", "created-at", "user-id-123")
+	add(FieldValidationStrict, NamingConventionKebabCase, false, false, true,
+		"UserID", "userId", "user_id", "-user-id", "user-id-", "user--id", "123-user")
+	addOne(FieldValidationStrict, NamingConventionKebabCase, false, false, "", true, "empty")
+
+	// Whitelist off: even exact abbreviations fail the convention check.
+	add(FieldValidationStrict, NamingConventionSnakeCase, false, false, true, "ID", "URL", "API")
+
+	// Security validation is mode-independent: it runs for Warn too, since only
+	// None short-circuits before it.
+	add(FieldValidationStrict, NamingConventionAny, false, true, true,
+		"${env:PASSWORD}", "jndi:ldap://evil") // Log4Shell style / JNDI injection
+	add(FieldValidationWarn, NamingConventionAny, false, true, true, "jndi:ldap://evil")
+
+	// Security off: normal keys pass regardless.
+	add(FieldValidationStrict, NamingConventionAny, false, false, false, "normal_key")
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s/%s/abbrev=%t/security=%t: %q",
+			tt.convention, tt.mode, tt.allowAbbrev, tt.enableSecurity, tt.key), func(t *testing.T) {
+			cfg := &FieldValidationConfig{
+				Mode:                     tt.mode,
+				Convention:               tt.convention,
+				AllowCommonAbbreviations: tt.allowAbbrev,
+				EnableSecurityValidation: tt.enableSecurity,
+			}
+			err := cfg.ValidateFieldKey(tt.key)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateFieldKey(%q) error = %v, wantErr %v", tt.key, err, tt.wantErr)
+			}
+			if err != nil && tt.wantErrContain != "" && !strings.Contains(err.Error(), tt.wantErrContain) {
+				t.Errorf("ValidateFieldKey(%q) error = %v, want it to mention %q", tt.key, err, tt.wantErrContain)
 			}
 		})
 	}
@@ -523,82 +447,6 @@ func TestIsCommonAbbreviation(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestValidateFieldKey_AbbreviationToggle pins the AllowCommonAbbreviations
-// switch: whitelist accepted when on, rejected when off.
-func TestValidateFieldKey_AbbreviationToggle(t *testing.T) {
-	t.Run("with common abbreviations", func(t *testing.T) {
-		cfg := StrictSnakeCaseConfig()
-		for _, key := range []string{"ID", "URL", "API", "HTTP", "user_id", "request_url"} {
-			if err := cfg.ValidateFieldKey(key); err != nil {
-				t.Errorf("Key %q should be allowed as common abbreviation: %v", key, err)
-			}
-		}
-	})
-
-	t.Run("without common abbreviations", func(t *testing.T) {
-		cfg := &FieldValidationConfig{
-			Mode:                     FieldValidationStrict,
-			Convention:               NamingConventionSnakeCase,
-			AllowCommonAbbreviations: false,
-			EnableSecurityValidation: false,
-		}
-		for _, key := range []string{"ID", "URL", "API"} {
-			if err := cfg.ValidateFieldKey(key); err == nil {
-				t.Errorf("Key %q should fail snake_case validation when abbreviations disabled", key)
-			}
-		}
-	})
-}
-
-// TestValidateFieldKey_AnyConvention pins NamingConventionAny accepting every
-// valid key shape.
-func TestValidateFieldKey_AnyConvention(t *testing.T) {
-	cfg := &FieldValidationConfig{
-		Mode:                     FieldValidationStrict,
-		Convention:               NamingConventionAny,
-		AllowCommonAbbreviations: false,
-		EnableSecurityValidation: false,
-	}
-	for _, key := range []string{"user_id", "userId", "UserId", "user-id", "ID", "URL"} {
-		if err := cfg.ValidateFieldKey(key); err != nil {
-			t.Errorf("Key %q should be allowed with NamingConventionAny: %v", key, err)
-		}
-	}
-}
-
-// TestValidateFieldKey_SecurityValidation pins the security layer: dangerous
-// keys rejected when enabled, normal keys unaffected by the toggle.
-func TestValidateFieldKey_SecurityValidation(t *testing.T) {
-	t.Run("dangerous keys rejected when enabled", func(t *testing.T) {
-		cfg := &FieldValidationConfig{
-			Mode:                     FieldValidationStrict,
-			Convention:               NamingConventionAny,
-			AllowCommonAbbreviations: false,
-			EnableSecurityValidation: true,
-		}
-		for _, key := range []string{
-			"${env:PASSWORD}",  // Log4Shell style
-			"jndi:ldap://evil", // JNDI injection
-		} {
-			if err := cfg.ValidateFieldKey(key); err == nil {
-				t.Errorf("Key %q should be rejected by security validation", key)
-			}
-		}
-	})
-
-	t.Run("normal key passes when disabled", func(t *testing.T) {
-		cfg := &FieldValidationConfig{
-			Mode:                     FieldValidationStrict,
-			Convention:               NamingConventionAny,
-			AllowCommonAbbreviations: false,
-			EnableSecurityValidation: false,
-		}
-		if err := cfg.ValidateFieldKey("normal_key"); err != nil {
-			t.Errorf("Normal key should pass: %v", err)
-		}
-	})
 }
 
 // ============================================================================
@@ -717,9 +565,11 @@ func TestFieldConstructors(t *testing.T) {
 	}
 }
 
-// TestFieldConstructorsWithLogging verifies that all field type groups work
-// with actual logging.
-func TestFieldConstructorsWithLogging(t *testing.T) {
+// TestFieldConstructorsRender logs every typed constructor's field through a
+// JSON logger and asserts the exact rendered value, not merely that some
+// output appeared (the former TestFieldConstructorsWithLogging only checked
+// the buffer was non-empty).
+func TestFieldConstructorsRender(t *testing.T) {
 	var buf bytes.Buffer
 	cfg := DefaultConfig()
 	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
@@ -731,46 +581,38 @@ func TestFieldConstructorsWithLogging(t *testing.T) {
 	}
 	defer func() { _ = logger.Close() }() // best-effort cleanup
 
-	now := time.Now()
+	fixed := time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC)
 	tests := []struct {
-		name   string
-		fields []Field
+		name  string
+		field Field
+		want  string // exact JSON rendering of key and value
 	}{
-		{"integer_types", []Field{
-			Int("int", 42),
-			Int8("int8", 8),
-			Int16("int16", 16),
-			Int32("int32", 32),
-			Int64("int64", 64),
-		}},
-		{"unsigned_types", []Field{
-			Uint("uint", 42),
-			Uint8("uint8", 8),
-			Uint16("uint16", 16),
-			Uint32("uint32", 32),
-			Uint64("uint64", 64),
-		}},
-		{"float_types", []Field{
-			Float32("float32", 3.14),
-			Float64("float64", 3.14159),
-		}},
-		{"time_types", []Field{
-			Duration("duration", 5*time.Second),
-			Time("time", now),
-		}},
-		{"special_types", []Field{
-			Bool("bool", true),
-			String("string", "value"),
-			Err(errors.New("test")),
-		}},
+		{"Int", Int("v", 42), `"v":42`},
+		{"Int8", Int8("v", 8), `"v":8`},
+		{"Int16", Int16("v", 16), `"v":16`},
+		{"Int32", Int32("v", 32), `"v":32`},
+		{"Int64", Int64("v", 64), `"v":64`},
+		{"Uint", Uint("v", 42), `"v":42`},
+		{"Uint8", Uint8("v", 8), `"v":8`},
+		{"Uint16", Uint16("v", 16), `"v":16`},
+		{"Uint32", Uint32("v", 32), `"v":32`},
+		{"Uint64", Uint64("v", 64), `"v":64`},
+		{"Float32", Float32("v", 3.14), `"v":3.14`},
+		{"Float64", Float64("v", 3.14159), `"v":3.14159`},
+		{"Bool true", Bool("v", true), `"v":true`},
+		{"Bool false", Bool("v", false), `"v":false`},
+		{"String", String("v", "value"), `"v":"value"`},
+		{"Duration", Duration("v", 5*time.Second), `"v":"5s"`},
+		{"Time", Time("v", fixed), `"v":"2024-01-15T10:30:00Z"`}, // RFC3339Nano, zero nanos trimmed
+		{"Err", Err(errors.New("test")), `"error":"test"`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			buf.Reset()
-			logger.InfoWith("test", tt.fields...)
-			if buf.Len() == 0 {
-				t.Errorf("%s: expected output", tt.name)
+			logger.InfoWith("render", tt.field)
+			if !strings.Contains(buf.String(), tt.want) {
+				t.Errorf("%s rendered output %s, want substring %s", tt.name, buf.String(), tt.want)
 			}
 		})
 	}

@@ -303,15 +303,19 @@ func NewMessageFormatter(config *FormatterConfig) *MessageFormatter {
 		timeCache:     newTimeCache(config.TimeFormat),
 	}
 
-	// Pre-compute JSON options to avoid allocations during logging
+	// Pre-compute JSON options to avoid allocations during logging.
+	// CONCURRENCY: jsonOpts.FieldNames points at the merged (formatter-owned)
+	// copy, not config.JSON.FieldNames — the formatter must retain no
+	// caller-owned pointers, or a post-New config mutation would race the
+	// logging hot path (see MergeWithDefaults).
 	if config.JSON != nil {
+		// Pre-merge field names at creation time
+		mf.cachedFieldNames = MergeWithDefaults(config.JSON.FieldNames)
 		mf.jsonOpts = &JSONOptions{
 			PrettyPrint: config.JSON.PrettyPrint,
 			Indent:      config.JSON.Indent,
-			FieldNames:  config.JSON.FieldNames,
+			FieldNames:  mf.cachedFieldNames,
 		}
-		// Pre-merge field names at creation time
-		mf.cachedFieldNames = MergeWithDefaults(config.JSON.FieldNames)
 	} else {
 		mf.jsonOpts = defaultJSONOptions
 		// Use default field names when no JSON config provided
@@ -395,7 +399,9 @@ func (f *MessageFormatter) formatArgToString(arg any) string {
 	case time.Duration:
 		return val.String()
 	case time.Time:
-		return val.Format(time.RFC3339)
+		// RFC3339Nano matches the JSON path and the fields text path, which both
+		// render sub-second precision; plain RFC3339 silently drops it.
+		return val.Format(time.RFC3339Nano)
 	case error:
 		// SEC-003: user-controlled Error method;
 		// FormatArgsToString is called before logCoreWithDepth's recover,
@@ -479,8 +485,9 @@ func (f *MessageFormatter) FormatFastWithMessageBytes(level LogLevel, caller str
 
 // formatTextInto writes the text-format log line for one entry into buf,
 // which must be empty (fresh from GetLineBuffer).
-// The message is written verbatim — control characters are NOT escaped, so a
-// newline in the message yields a multi-line text entry. Text format targets
+// The message is written verbatim — this layer does not escape control characters;
+// every logger entry path sanitizes them upstream (SanitizeControlChars), so a
+// direct formatter caller must apply that itself. Text format targets
 // human/console reading; use LogFormatJSON for strict line-oriented outputs
 // (its encoder escapes all control characters, keeping one entry per line).
 func (f *MessageFormatter) formatTextInto(buf *bytes.Buffer, level LogLevel, caller string, message string, fields []Field) {
@@ -534,14 +541,23 @@ func (f *MessageFormatter) formatTextInto(buf *bytes.Buffer, level LogLevel, cal
 	}
 	buf.WriteString(message)
 
-	// Add fields directly to buffer to avoid intermediate string allocation
+	// Add fields directly to buffer to avoid intermediate string allocation.
+	// Duplicate keys render every occurrence here; the JSON writers collapse
+	// them last-wins (hasLaterFieldKey). Duplicates are a pathological caller
+	// shape (mergeFieldSlices caps slices at 1000), and the O(n²) collapse scan
+	// is deliberately not paid on the text path — the two formats agree for
+	// any well-formed entry.
 	if len(fields) > 0 {
 		for _, field := range fields {
 			if field.Key == "" {
 				continue
 			}
 			buf.WriteByte(' ')
-			buf.WriteString(field.Key)
+			// SECURITY: quote/escape the key like a value (formatStringValueBytes quotes
+			// only when NeedsQuoting fires, so clean identifiers are byte-identical to the
+			// previous raw write). A raw key write let a newline inside a caller-derived key
+			// forge additional log lines (CWE-117), the same class the value path already guards.
+			formatStringValueBytes(buf, field.Key)
 			buf.WriteByte('=')
 			formatFieldBytes(buf, field)
 		}
@@ -619,6 +635,10 @@ func (f *MessageFormatter) formatJSONMapInto(buf *bytes.Buffer, level LogLevel, 
 			// Normalize top-level values the two paths otherwise encode differently:
 			// encoding/json writes a bare float64 Duration as a nanosecond count and rejects NaN/±Inf outright,
 			// while the direct writer renders Duration.String() and null.
+			// SCOPE: top-level only. Durations nested inside typed containers
+			// (e.g. []time.Duration) skip this switch and encode via encoding/json
+			// as nanosecond counts; recursive normalization would add a reflection
+			// walk to the structured JSON hot path — deliberate tradeoff.
 			switch n := v.(type) {
 			case float64:
 				if math.IsNaN(n) || math.IsInf(n, 0) {
@@ -644,7 +664,9 @@ func (f *MessageFormatter) formatJSONMapInto(buf *bytes.Buffer, level LogLevel, 
 	if fieldsMapPtr != nil {
 		fieldsMap := *fieldsMapPtr
 		clear(fieldsMap) // SECURITY: Zero all values before deciding
-		// Use pre-clear count to decide whether to return to pool
+		// Use pre-clear count to decide whether to return to pool.
+		// GATE CALIBER: this pool gates by entry count (<=20 keys), unlike the
+		// byte-cap gates on the buffer pools — contents are cleared either way.
 		if fieldsCount <= 20 {
 			// Only return small maps to pool
 			jsonFieldsMapPool.Put(fieldsMapPtr)
@@ -703,7 +725,10 @@ func isSimpleJSONValue(v any) bool {
 //
 // Output matches the shape encoding/json produces for the same entry (newline + indent nesting, ":
 // " after keys) but with a deterministic key order (timestamp, level, caller, message,
-// fields) instead of the map path's alphabetically sorted keys (encoding/json sorts map keys).
+// fields). The map fallback path emits members in Go map iteration order — NOT sorted;
+// only PrettyPrint output (produced by encoding/json, which sorts map keys) is
+// alphabetical. Byte-stable top-level member order therefore exists only on the
+// direct path; consumers needing it should stay on compact mode.
 // Scalar values are formatted by the same writers as the compact fast path,
 // so the two paths stay byte-consistent.
 //
@@ -768,14 +793,8 @@ func (f *MessageFormatter) formatJSONDirectCompactInto(buf *bytes.Buffer, level 
 			// the first field key opens with just a quote, later ones with a comma.
 			// Field values are complete tokens (writeJSONValueFast supplies its own quotes),
 			// so their prefixes end at the colon.
-			if fieldFirst {
-				buf.WriteString(`"`)
-				buf.WriteString(field.Key)
-				buf.WriteString(`":`)
-				fieldFirst = false
-			} else {
-				writeCompactMemberPrefix(buf, field.Key, false, false)
-			}
+			writeJSONFieldKeyPrefix(buf, field.Key, fieldFirst)
+			fieldFirst = false
 			if !writeJSONFieldFast(buf, field) {
 				return false // Need fallback for complex type
 			}
@@ -855,16 +874,40 @@ func (f *MessageFormatter) formatJSONDirectPrettyInto(buf *bytes.Buffer, level L
 	return true
 }
 
+// jsonKeyNeedsEscape reports whether key contains any byte that requires JSON escaping:
+// control chars, quote, backslash, HTML-significant chars, or any non-ASCII byte
+// (its UTF-8 validity is decided by the escaping writer). Clean keys skip the escape path.
+func jsonKeyNeedsEscape(key string) bool {
+	for i := range len(key) {
+		if needsJSONEscape[key[i]] || key[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
 // writeCompactMemberPrefix writes the separator,
 // quoted key and colon that open a compact-mode JSON member: `{"key":` before the first member,
 // `,"key":` after it. quoteValue selects the ending:
 // true emits the string value's opening quote (`":"`) for content written via writeJSONStringBody (which closes the quote);
 // false leaves the bare colon for a complete token written by writeJSONValueFast (or nested `{` of the fields object).
+// SECURITY: a key that needs JSON escaping (quotes, control bytes, non-ASCII) is escaped;
+// a raw write would let a hostile key (e.g. a caller-derived HTTP header name) close the
+// string early and forge JSON members or break the JSON Lines line.
 func writeCompactMemberPrefix(buf *bytes.Buffer, key string, first, quoteValue bool) {
 	if first {
 		buf.WriteString(`{"`)
 	} else {
 		buf.WriteString(`,"`)
+	}
+	if jsonKeyNeedsEscape(key) {
+		writeJSONStringBody(buf, key) // escaped body + closing quote
+		if quoteValue {
+			buf.WriteString(`:"`)
+		} else {
+			buf.WriteByte(':')
+		}
+		return
 	}
 	buf.WriteString(key)
 	if quoteValue {
@@ -872,6 +915,25 @@ func writeCompactMemberPrefix(buf *bytes.Buffer, key string, first, quoteValue b
 	} else {
 		buf.WriteString(`":`)
 	}
+}
+
+// writeJSONFieldKeyPrefix writes one fields-object member key for the compact direct writer:
+// `"key":` before the first field, `,"key":` after it (the object's `{` was already written).
+// SECURITY: same escaping rule as writeCompactMemberPrefix —
+// field keys can be caller-derived and must never pass through raw.
+func writeJSONFieldKeyPrefix(buf *bytes.Buffer, key string, first bool) {
+	if first {
+		buf.WriteByte('"')
+	} else {
+		buf.WriteString(`,"`)
+	}
+	if jsonKeyNeedsEscape(key) {
+		writeJSONStringBody(buf, key) // escaped body + closing quote
+		buf.WriteByte(':')
+		return
+	}
+	buf.WriteString(key)
+	buf.WriteString(`":`)
 }
 
 // hasLaterFieldKey reports whether any field at index from onward carries key.
@@ -962,7 +1024,7 @@ func (f *MessageFormatter) FullPath() bool {
 //  2. Verify pcs[0] still matches the learned anchor (guards against a future
 //     second call site of FormatWithMessage sharing this formatter).
 //  3. Index straight to the user-code frame's PC (no frame walking).
-//  4. Resolve that PC's file:line through the shared callerCache.
+//  4. Resolve that PC's file:line through the shared callerCacheTable.
 //
 // Cold path (first call from an anchor, anchor changed,
 // or a stack too shallow to contain the user frame): full capture + walk,

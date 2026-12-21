@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -85,21 +86,14 @@ func DefaultJSONFieldNames() *JSONFieldNames {
 
 // MergeWithDefaults replaces every empty member of f with its DefaultJSONFieldNames value;
 // nil returns the defaults.
+// CONCURRENCY: the result is ALWAYS a fresh copy, even when f is complete —
+// the formatter caches the result for the logger's lifetime, so returning f
+// itself would alias caller-owned memory and turn a post-New mutation of the
+// caller's JSONFieldNames into a hot-path data race.
 func MergeWithDefaults(f *JSONFieldNames) *JSONFieldNames {
-	if f == nil {
-		return DefaultJSONFieldNames()
-	}
-
-	if f.IsComplete() {
-		return f
-	}
-
-	result := &JSONFieldNames{
-		Timestamp: f.Timestamp,
-		Level:     f.Level,
-		Caller:    f.Caller,
-		Message:   f.Message,
-		Fields:    f.Fields,
+	result := &JSONFieldNames{}
+	if f != nil {
+		*result = *f
 	}
 
 	defaults := DefaultJSONFieldNames()
@@ -281,7 +275,7 @@ const maxJSONDepth = 100
 func writeJSONValueFastWithDepth(buf *bytes.Buffer, v any, depth int) bool {
 	// SECURITY: Check depth limit to prevent stack overflow
 	if depth > maxJSONDepth {
-		return false // Fall back to standard encoder which handles this safely
+		return false // Fall back to the standard encoder; its error path degrades per field (see formatJSONStandardInto)
 	}
 
 	switch val := v.(type) {
@@ -509,6 +503,16 @@ func writeJSONStringBody(buf *bytes.Buffer, s string) {
 	for i < len(s) {
 		c := s[i]
 		if c >= 0x80 {
+			// U+2028 (line separator) / U+2029 (paragraph separator):
+			// escaped unconditionally, byte-matching encoding/json (which always
+			// escapes both for JS compatibility) so a value rendered by the fast
+			// path and the standard map path stays byte-identical.
+			if c == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9) {
+				buf.WriteString(`\u202`)
+				buf.WriteByte(HexChars[s[i+2]&0x0f])
+				i += 3
+				continue
+			}
 			r, size := utf8.DecodeRuneInString(s[i:])
 			if r == utf8.RuneError && size == 1 {
 				buf.WriteString("\\ufffd")
@@ -552,6 +556,59 @@ func writeJSONStringBody(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
 }
 
+// rebuildEncodableJSONValue converts one value that failed the standard entry
+// encode into an encodable replacement. The value's own JSON rendering is
+// preferred (custom MarshalJSON output survives); a marshal error or recovered
+// panic degrades to an escaped reason string, so the degradation stays
+// observable without breaking the line's JSON (the C-7 escape discipline).
+// A plain container degrades per CHILD — visited-set guarded against cycles —
+// so one bad leaf does not collapse healthy siblings in the same container.
+func rebuildEncodableJSONValue(v any) any {
+	return rebuildEncodableValue(v, make(map[uintptr]bool))
+}
+
+func rebuildEncodableValue(v any, visited map[uintptr]bool) any {
+	data, err := SafeJSONMarshal(v)
+	if err == nil {
+		var out any
+		if json.Unmarshal(data, &out) == nil {
+			return out
+		}
+		return ConvertValue(v)
+	}
+	switch c := v.(type) {
+	case map[string]any:
+		ptr := reflect.ValueOf(c).Pointer()
+		if visited[ptr] {
+			return "[CIRCULAR_REFERENCE]"
+		}
+		// Path-scope the mark (unlike the filter walk's flat fail-safe set):
+		// unmarking on backtrack keeps a healthy DAG branch — one map shared by
+		// two siblings — rendering at every occurrence, while a true cycle still
+		// meets its own ancestor's mark on the current path.
+		visited[ptr] = true
+		out := make(map[string]any, len(c))
+		for k2, v2 := range c {
+			out[k2] = rebuildEncodableValue(v2, visited)
+		}
+		delete(visited, ptr)
+		return out
+	case []any:
+		ptr := reflect.ValueOf(c).Pointer()
+		if visited[ptr] {
+			return "[CIRCULAR_REFERENCE]"
+		}
+		visited[ptr] = true
+		out := make([]any, len(c))
+		for i2, v2 := range c {
+			out[i2] = rebuildEncodableValue(v2, visited)
+		}
+		delete(visited, ptr)
+		return out
+	}
+	return SanitizeControlChars(fmt.Sprintf("<unencodable: %v>", err))
+}
+
 // formatJSONStandardInto encodes entry with the standard library encoder,
 // writing into dst (which must be empty on entry) via a pooled encoder+buffer pair,
 // and copies the encoded bytes over — no intermediate string allocation.
@@ -560,8 +617,17 @@ func formatJSONStandardInto(dst *bytes.Buffer, entry map[string]any, opts *JSONO
 	pe := jsonEncoderPool.Get().(*pooledEncoder)
 	pe.buf.Reset()
 
-	// SECURITY: Zero buffer contents before returning to pool
+	// SECURITY: Zero buffer contents before returning to pool.
+	// Oversized gate at PUT time (in the defer): one huge entry (messages can
+	// reach maxMessageSize) would otherwise park an equally large buffer in the
+	// pool for the process lifetime — the package-wide oversized-buffer
+	// retention gate. The gate must run at put time, not at entry: the cap seen
+	// on Get reflects the buffer's previous life, and an oversized buffer
+	// dropped here must never skip the encode itself.
 	defer func() {
+		if pe.buf.Cap() > MaxDebugBufferSize {
+			return
+		}
 		b := pe.buf.Bytes()
 		for i := range b {
 			b[i] = 0
@@ -592,6 +658,38 @@ func formatJSONStandardInto(dst *bytes.Buffer, entry map[string]any, opts *JSONO
 		return pe.enc.Encode(entry)
 	}()
 	if encodeErr != nil {
+		// Field-local degradation: the standard encoder fails (or panics) on ONE
+		// unmarshalable value — a cyclic map, a hostile MarshalJSON — and without
+		// this rebuild the whole entry (message, level, timestamp, every other
+		// field) would be replaced by the bare error object below. Happy-path
+		// output is untouched: this runs only on the error path.
+		for k, v := range entry {
+			if IsComplexValue(v) {
+				entry[k] = rebuildEncodableJSONValue(v)
+			}
+		}
+		retryErr := func() (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("json encode panic: %v", r)
+				}
+			}()
+			// Zero (not just Reset) before the retry: the failed first attempt
+			// may have written partial entry bytes that outlive len() after a
+			// shorter retry, and the deferred zero below only covers the current
+			// length — the package-wide zero-on-return discipline requires
+			// clearing the first attempt's residue too.
+			zeroBuffer(pe.buf)
+			return pe.enc.Encode(entry)
+		}()
+		if retryErr == nil {
+			data := pe.buf.Bytes()
+			if len(data) > 0 && data[len(data)-1] == '\n' {
+				data = data[:len(data)-1]
+			}
+			dst.Write(data)
+			return
+		}
 		dst.Reset()
 		// The error text is attacker-influenced (a custom MarshalJSON can return quotes and newlines);
 		// escape it so the fallback stays valid JSON and cannot forge extra log lines.

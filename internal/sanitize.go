@@ -174,6 +174,148 @@ scan:
 	return resultStr
 }
 
+// stripClass classifies each byte for the hidden-control scan,
+// finer than sanitizeClass because \t\n\r are regex \s members the value
+// patterns already match and must pass through untouched.
+const (
+	stripClassPass  byte = iota // printable, \t, \n, \r, and multibyte non-lead bytes: never changed
+	stripClassLead              // 0xE2/0xEF: may lead a hidden Unicode sequence (BOM, zero-width/bidi)
+	stripClassDrop              // \x00, DEL, and ESC: removed (or spaced) as whole units
+	stripClassSpace             // other C0 controls (except \t\n\r): always collapsed to one space
+)
+
+// stripClassTable maps every byte to its stripClass.
+var stripClassTable = func() (t [256]byte) {
+	for i := 0; i < 0x20; i++ {
+		t[i] = stripClassSpace
+	}
+	t['\t'] = stripClassPass
+	t['\n'] = stripClassPass
+	t['\r'] = stripClassPass
+	t[0x00] = stripClassDrop
+	t[0x7f] = stripClassDrop
+	t[0x1b] = stripClassDrop // ESC heads a whole ANSI sequence
+	t[0xE2] = stripClassLead
+	t[0xEF] = stripClassLead
+	return t
+}()
+
+// HasHiddenControls reports whether s contains any byte the hidden-control
+// strippers would change: null, DEL, ESC, non-\t\n\r C0 controls, BOM, or a
+// zero-width/bidi sequence. Clean input costs one O(n) table scan, and a lead
+// byte that begins an ordinary sequence (em dash, Euro sign, typographic quotes)
+// is not a hit — those are far too common to pay the strip pass for.
+func HasHiddenControls(message string) bool {
+	msgLen := len(message)
+	for i := 0; i < msgLen; i++ {
+		switch stripClassTable[message[i]] {
+		case stripClassDrop, stripClassSpace:
+			return true
+		case stripClassLead:
+			if i+2 < msgLen && message[i+1]&0xC0 == 0x80 && message[i+2]&0xC0 == 0x80 {
+				if message[i] == 0xEF && message[i+1] == 0xBB && message[i+2] == 0xBF {
+					return true // BOM
+				}
+				if message[i] == 0xE2 && isUnicodeControlSequence(message[i+1], message[i+2]) {
+					return true // zero-width/bidi control
+				}
+			}
+		}
+	}
+	return false
+}
+
+// StripDeletedControls removes the characters SanitizeControlChars deletes outright
+// (null, DEL, ANSI escape sequences, BOM, zero-width/bidi controls) and collapses
+// the C0 controls it would render as \xNN (except \t\n\r) to a single space.
+// This is the first normalization variant for the sensitive-data pattern scan:
+// deletion REJOINS a keyword split by a hidden byte ("pass\x00word"), letting the
+// pattern match the reformed keyword. \t\n\r pass through: they are \s members.
+// The result is input itself when nothing needs changing — the clean case stays zero-cost.
+func StripDeletedControls(message string) string {
+	return stripHiddenControls(message, false)
+}
+
+// SpaceNeutralizedControls replaces every hidden control unit — null, DEL, ANSI
+// escape sequences, BOM, zero-width/bidi controls, and non-\t\n\r C0 controls —
+// with a single space. This is the second normalization variant for the
+// sensitive-data pattern scan: a hidden byte that REPLACED a separator
+// ("password\x00hunter2") must become a real separator, or deleting it would
+// fuse keyword and value into one unmatchable word.
+func SpaceNeutralizedControls(message string) string {
+	return stripHiddenControls(message, true)
+}
+
+// stripHiddenControls applies the shared hidden-control rewrite.
+// toSpace selects the variant: false deletes whole units, true replaces each
+// with one space. The lead byte of an invalid/truncated 3-byte sequence passes
+// through byte-wise, like SanitizeControlChars.
+func stripHiddenControls(message string, toSpace bool) string {
+	msgLen := len(message)
+	if msgLen == 0 {
+		return message
+	}
+	if !HasHiddenControls(message) {
+		return message
+	}
+
+	resultPtr := sanitizeBufferPool.Get().(*[]byte)
+	result := (*resultPtr)[:0]
+
+	for i := 0; i < msgLen; i++ {
+		b := message[i]
+		switch stripClassTable[b] {
+		case stripClassDrop:
+			if b == 0x1b {
+				// One space per ANSI sequence in space mode; the whole
+				// sequence disappears in delete mode (mirroring the sanitizer).
+				if toSpace {
+					result = append(result, ' ')
+				}
+				i += skipAnsiSequenceString(message, i+1)
+				continue
+			}
+			if toSpace {
+				result = append(result, ' ')
+			}
+		case stripClassSpace:
+			result = append(result, ' ')
+		case stripClassLead:
+			// The two continuation bytes must be valid; otherwise the lead is
+			// invalid UTF-8 and passes through byte-wise like SanitizeControlChars.
+			if i+2 < msgLen && message[i+1]&0xC0 == 0x80 && message[i+2]&0xC0 == 0x80 {
+				if b == 0xEF && message[i+1] == 0xBB && message[i+2] == 0xBF {
+					if toSpace {
+						result = append(result, ' ')
+					}
+					i += 2 // BOM removed
+					continue
+				}
+				if b == 0xE2 && isUnicodeControlSequence(message[i+1], message[i+2]) {
+					if toSpace {
+						result = append(result, ' ')
+					}
+					i += 2 // zero-width/bidi control removed
+					continue
+				}
+				result = append(result, b, message[i+1], message[i+2])
+				i += 2
+				continue
+			}
+			result = append(result, b)
+		default:
+			result = append(result, b)
+		}
+	}
+
+	resultStr := string(result)
+	zeroSlice(resultPtr)
+	if cap(*resultPtr) <= MaxDebugBufferSize {
+		sanitizeBufferPool.Put(resultPtr)
+	}
+	return resultStr
+}
+
 // isUnicodeControlSequence checks if a UTF-8 sequence is a dangerous Unicode control character.
 // The first byte (0xE2) is already checked, this checks bytes 2 and 3.
 // Dangerous characters include:

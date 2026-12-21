@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"compress/gzip"
 	"errors"
 	"os"
@@ -300,6 +301,9 @@ func TestGetBackupPath(t *testing.T) {
 			want:     "test_log_2.log.gz",
 		},
 		{
+			// Conscious pin of current behavior, not a guarantee: an
+			// extension-less base yields prefix "<base>_" and empty ext,
+			// so the index separator doubles the underscore ("test__3").
 			name:     "no extension",
 			basePath: "test",
 			index:    3,
@@ -357,53 +361,91 @@ func TestOpenFileExclusive(t *testing.T) {
 	}
 }
 
-// TestRotateBackupsCleanup consolidates the excess-backup scenarios: when
-// backups exceed maxBackups the oldest are removed and the newest are kept;
-// at or under the limit nothing is removed; maxBackups=0 disables cleanup
-// entirely.
-func TestRotateBackupsCleanup(t *testing.T) {
+// TestBackupExcessCleanup drives the excess-backup retention through both
+// entry points (the cleanupExcessBackups implementation and the RotateBackups
+// wrapper) over the maxBackups axis, plus compression and non-backup files.
+// maxBackups=0 is the deliberate divergence between the two entries: the raw
+// helper treats it as an empty retention set (removes all), while RotateBackups
+// guards it to a no-op; both no-op on an unreadable backup directory.
+func TestBackupExcessCleanup(t *testing.T) {
 	tests := []struct {
 		name        string
-		createCount int // backups to create before rotating
-		maxBackups  int // limit passed to RotateBackups (0 = unlimited)
+		entry       string // "cleanupExcessBackups" or "RotateBackups"
+		createCount int    // backups to create before cleanup
+		maxBackups  int    // retention limit passed to the entry point
 		compress    bool
-		wantDeleted int // number of oldest backups that must be gone; the rest must remain
+		extraDirs   []int    // backup-named directories (must be skipped)
+		extraFiles  []string // malformed/unrelated names (must survive)
+		wantRemoved int      // number of oldest backups that must be gone; the rest must remain
 	}{
-		{"under limit keeps all", 2, 5, false, 0},
-		{"over limit removes oldest", 5, 3, false, 2},
-		{"compressed over limit removes oldest", 7, 3, true, 4},
-		{"shrunk limit prunes backlog", 10, 5, true, 5},
-		{"zero means unlimited", 3, 0, false, 0},
+		{"cleanup zero limit removes all", "cleanupExcessBackups", 2, 0, false, nil, nil, 2},
+		{"rotate zero limit is a no-op", "RotateBackups", 2, 0, false, nil, nil, 0},
+		{"cleanup under limit keeps all", "cleanupExcessBackups", 2, 3, false, nil, nil, 0},
+		{"rotate under limit keeps all", "RotateBackups", 2, 3, false, nil, nil, 0},
+		{"cleanup over limit removes oldest", "cleanupExcessBackups", 4, 2, false, nil, nil, 2},
+		{"rotate over limit removes oldest", "RotateBackups", 4, 2, false, nil, nil, 2},
+		{"rotate compressed over limit", "RotateBackups", 5, 3, true, nil, nil, 2},
+		{"cleanup compressed shrunk cap", "cleanupExcessBackups", 10, 5, true, nil, nil, 5},
+		{"rotate compressed shrunk cap", "RotateBackups", 10, 5, true, nil, nil, 5},
+		{"backup-named directories are skipped", "cleanupExcessBackups", 2, 1, false, []int{9}, nil, 1},
+		{"malformed and unrelated names survive", "cleanupExcessBackups", 2, 1, false, nil, []string{"app_log_abc.log", "unrelated.log"}, 1},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tmpDir := t.TempDir()
-			basePath := filepath.Join(tmpDir, "test.log")
+			dir := t.TempDir()
+			base := filepath.Join(dir, "app.log")
 
 			for i := 1; i <= tt.createCount; i++ {
-				backupPath := GetBackupPath(basePath, i, tt.compress)
-				if err := os.WriteFile(backupPath, []byte("backup"), 0o644); err != nil {
+				if err := os.WriteFile(GetBackupPath(base, i, tt.compress), []byte("backup"), 0o600); err != nil {
 					t.Fatalf("create backup %d: %v", i, err)
 				}
 			}
-
-			RotateBackups(basePath, tt.maxBackups, tt.compress)
-
-			for i := 1; i <= tt.wantDeleted; i++ {
-				backupPath := GetBackupPath(basePath, i, tt.compress)
-				if _, err := os.Stat(backupPath); !os.IsNotExist(err) {
-					t.Errorf("backup %d should be deleted (oldest, beyond maxBackups)", i)
+			for _, i := range tt.extraDirs {
+				if err := os.Mkdir(GetBackupPath(base, i, false), 0o750); err != nil {
+					t.Fatalf("create backup dir %d: %v", i, err)
 				}
 			}
-			for i := tt.wantDeleted + 1; i <= tt.createCount; i++ {
-				backupPath := GetBackupPath(basePath, i, tt.compress)
-				if _, err := os.Stat(backupPath); err != nil {
-					t.Errorf("backup %d should exist after rotation", i)
+			for _, name := range tt.extraFiles {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0o600); err != nil {
+					t.Fatalf("create %s: %v", name, err)
+				}
+			}
+
+			if tt.entry == "cleanupExcessBackups" {
+				cleanupExcessBackups(base, tt.maxBackups, nil)
+			} else {
+				RotateBackups(base, tt.maxBackups)
+			}
+
+			for i := 1; i <= tt.wantRemoved; i++ {
+				if _, err := os.Stat(GetBackupPath(base, i, tt.compress)); !os.IsNotExist(err) {
+					t.Errorf("backup %d should be removed (oldest beyond maxBackups), stat err = %v", i, err)
+				}
+			}
+			for i := tt.wantRemoved + 1; i <= tt.createCount; i++ {
+				if _, err := os.Stat(GetBackupPath(base, i, tt.compress)); err != nil {
+					t.Errorf("backup %d should survive, stat: %v", i, err)
+				}
+			}
+			for _, i := range tt.extraDirs {
+				if _, err := os.Stat(GetBackupPath(base, i, false)); err != nil {
+					t.Errorf("backup-named dir %d should be skipped, stat: %v", i, err)
+				}
+			}
+			for _, name := range tt.extraFiles {
+				if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+					t.Errorf("%s should survive, stat: %v", name, err)
 				}
 			}
 		})
 	}
+
+	t.Run("missing directory is a no-op", func(t *testing.T) {
+		base := filepath.Join(t.TempDir(), "missing", "app.log")
+		cleanupExcessBackups(base, 2, nil) // must not panic
+		RotateBackups(base, 2)
+	})
 }
 
 func TestCompressFile(t *testing.T) {
@@ -457,86 +499,242 @@ func TestCompressFileErrors(t *testing.T) {
 	}
 }
 
-func TestCleanupOldFiles(t *testing.T) {
+// TestCompressFileOutputGolden pins the F-G determinism requirement: the .gz
+// output bytes must stay identical to the pre-hardening implementation, which
+// is exactly what a default-configured gzip.Writer over the same input emits
+// (no name, no modtime in the header — the temp file name must not leak in).
+func TestCompressFileOutputGolden(t *testing.T) {
 	tmpDir := t.TempDir()
-	basePath := filepath.Join(tmpDir, "test.log")
+	testFile := filepath.Join(tmpDir, "golden.log")
+	testData := bytes.Repeat([]byte("golden compression payload - "), 500)
 
-	// Create some old backup files using proper naming pattern
-	oldFile1 := GetBackupPath(basePath, 1, false)
-	oldFile2 := GetBackupPath(basePath, 2, false)
-	newFile := GetBackupPath(basePath, 3, false)
+	if err := os.WriteFile(testFile, testData, 0o600); err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	if err := CompressFile(testFile); err != nil {
+		t.Fatalf("CompressFile() error = %v", err)
+	}
 
-	// Create files with different ages
-	err := os.WriteFile(oldFile1, []byte("old1"), 0644)
+	got, err := os.ReadFile(testFile + ".gz")
 	if err != nil {
-		t.Fatalf("Failed to create old file: %v", err)
+		t.Fatalf("read compressed output: %v", err)
 	}
 
-	err = os.WriteFile(oldFile2, []byte("old2"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create old file: %v", err)
+	var want bytes.Buffer
+	gw := gzip.NewWriter(&want)
+	if _, err := gw.Write(testData); err != nil {
+		t.Fatalf("golden gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("golden gzip close: %v", err)
 	}
 
-	err = os.WriteFile(newFile, []byte("new"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create new file: %v", err)
+	if !bytes.Equal(got, want.Bytes()) {
+		t.Errorf("compressed output changed: got %d bytes, want the byte-identical default-gzip encoding (%d bytes)", len(got), want.Len())
 	}
 
-	// Make old files actually old
-	oldTime := time.Now().Add(-2 * time.Hour)
-	err = os.Chtimes(oldFile1, oldTime, oldTime)
-	if err != nil {
-		t.Fatalf("Failed to change file time: %v", err)
-	}
-
-	err = os.Chtimes(oldFile2, oldTime, oldTime)
-	if err != nil {
-		t.Fatalf("Failed to change file time: %v", err)
-	}
-
-	// Cleanup files older than 1 hour
-	if err := CleanupOldFiles(basePath, time.Hour); err != nil {
-		t.Fatalf("CleanupOldFiles failed: %v", err)
-	}
-
-	// Check that old files are removed
-	if _, err := os.Stat(oldFile1); !os.IsNotExist(err) {
-		t.Error("Old file should be removed")
-	}
-
-	if _, err := os.Stat(oldFile2); !os.IsNotExist(err) {
-		t.Error("Old file should be removed")
-	}
-
-	// Check that new file still exists
-	if _, err := os.Stat(newFile); err != nil {
-		t.Error("New file should still exist")
+	// No temp leftovers on the success path.
+	matches, _ := filepath.Glob(filepath.Join(tmpDir, "golden.log.gz.tmp*"))
+	if len(matches) != 0 {
+		t.Errorf("temp files survived a successful compression: %v", matches)
 	}
 }
 
-func TestCleanupOldFilesZeroAge(t *testing.T) {
+// TestCompressFileSkipsPrePlacedSymlink pins the F-G temp-file defense: a
+// symlink pre-placed at the historically predictable ".gz.tmp" path must not
+// be written through — compression succeeds under an unpredictable name and
+// the victim file keeps its content.
+func TestCompressFileSkipsPrePlacedSymlink(t *testing.T) {
 	tmpDir := t.TempDir()
-	basePath := filepath.Join(tmpDir, "test.log")
+	testFile := filepath.Join(tmpDir, "victim.log")
+	victim := filepath.Join(tmpDir, "victim-target.txt")
 
-	// A genuinely old backup that WOULD match the cleanup glob: maxAge <= 0
-	// disables age-based cleanup entirely, so even this file must survive.
-	// (The previous version created "test.log.1", which never matches the
-	// backup naming scheme and could not fail under any maxAge behavior.)
-	backup := GetBackupPath(basePath, 1, false)
-	if err := os.WriteFile(backup, []byte("test"), 0o644); err != nil {
-		t.Fatalf("Failed to create backup file: %v", err)
+	if err := os.WriteFile(testFile, []byte("compress me"), 0o600); err != nil {
+		t.Fatalf("create source: %v", err)
 	}
-	oldTime := time.Now().Add(-24 * time.Hour)
-	if err := os.Chtimes(backup, oldTime, oldTime); err != nil {
-		t.Fatalf("Failed to age backup file: %v", err)
+	if err := os.WriteFile(victim, []byte("do not truncate me"), 0o600); err != nil {
+		t.Fatalf("create victim: %v", err)
 	}
-
-	if err := CleanupOldFiles(basePath, 0); err != nil {
-		t.Fatalf("CleanupOldFiles failed: %v", err)
+	// The old predictable temp path, now a pre-placed symlink.
+	if err := os.Symlink(victim, testFile+".gz.tmp"); err != nil {
+		t.Skipf("cannot create symlink (OS support/privilege required): %v", err)
 	}
 
-	if _, err := os.Stat(backup); err != nil {
-		t.Error("Old backup should survive when maxAge=0 (cleanup disabled)")
+	if err := CompressFile(testFile); err != nil {
+		t.Fatalf("CompressFile() error = %v, want success under an unpredictable temp name", err)
+	}
+
+	data, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatalf("read victim: %v", err)
+	}
+	if string(data) != "do not truncate me" {
+		t.Errorf("victim file was written through the symlink: %q", data)
+	}
+	if err := verifyGzipFile(testFile + ".gz"); err != nil {
+		t.Errorf("compressed output invalid: %v", err)
+	}
+}
+
+// TestCompressSourceSymlinkRejected pins the F-G source defense: a backup
+// swapped for a symlink is rejected instead of read through.
+func TestCompressSourceSymlinkRejected(t *testing.T) {
+	tmpDir := t.TempDir()
+	target := filepath.Join(tmpDir, "secret.txt")
+	backup := filepath.Join(tmpDir, "app_log_1.log")
+
+	if err := os.WriteFile(target, []byte("attacker-chosen content"), 0o600); err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	if err := os.Symlink(target, backup); err != nil {
+		t.Skipf("cannot create symlink (OS support/privilege required): %v", err)
+	}
+
+	if err := CompressFile(backup); err == nil {
+		t.Error("CompressFile() over a symlinked source = nil error, want rejection")
+	}
+}
+
+// TestRotateBackupsWithSkip pins the F-H guard: a registered in-flight
+// compression target survives retention cleanup, and the next cleanup after
+// its registration is removed reclaims it.
+func TestRotateBackupsWithSkip(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "app.log")
+	backups := make([]string, 0, 4)
+	for i := 1; i <= 4; i++ {
+		p := GetBackupPath(base, i, false)
+		if err := os.WriteFile(p, []byte("backup"), 0o600); err != nil {
+			t.Fatalf("create backup %d: %v", i, err)
+		}
+		backups = append(backups, p)
+	}
+
+	// Cap 2, four backups: the two OLDEST (indexes 1 and 2) are excess.
+	// Index 1 is registered as in-flight (compressor has not finished it),
+	// so only index 2 is removed this round; 3 and 4 stay within the cap.
+	inFlight := backups[0]
+	RotateBackupsWithSkip(base, 2, func(path string) bool { return path == inFlight })
+
+	if _, err := os.Stat(inFlight); err != nil {
+		t.Errorf("in-flight backup was deleted by cleanup: %v", err)
+	}
+	if _, err := os.Stat(backups[1]); !os.IsNotExist(err) {
+		t.Errorf("backup %s should be removed (oldest not in flight), stat err = %v", backups[1], err)
+	}
+	for _, p := range backups[2:] {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("backup %s should survive (within cap or skipped): %v", p, err)
+		}
+	}
+
+	// Once the compressor finished (registration removed), the next cleanup
+	// reclaims the skipped backup.
+	RotateBackupsWithSkip(base, 2, func(path string) bool { return path == inFlight })
+	// Still skipped: the predicate decides, not history.
+	if _, err := os.Stat(inFlight); err != nil {
+		t.Errorf("in-flight backup deleted while the predicate still vouches for it: %v", err)
+	}
+
+	RotateBackupsWithSkip(base, 2, nil)
+	if _, err := os.Stat(inFlight); !os.IsNotExist(err) {
+		t.Errorf("skipped backup should be reclaimed once no longer in flight, stat err = %v", err)
+	}
+}
+
+// cleanupFile is one entry of a TestCleanupOldFilesMatrix file set.
+type cleanupFile struct {
+	name string
+	aged bool // backdate the mtime beyond any realistic cutoff
+}
+
+// TestCleanupOldFilesMatrix drives age-based retention over the maxAge axis
+// and the backup-identity filter in one table: only library-produced backup
+// names (the strict parseBackupIndex identity, compressed form included) may
+// be removed, user files sharing the prefix and the live log must survive, and
+// maxAge<=0 disables the sweep entirely.
+func TestCleanupOldFilesMatrix(t *testing.T) {
+	tests := []struct {
+		name     string
+		maxAge   time.Duration
+		files    []cleanupFile
+		wantGone []string
+		wantKept []string
+	}{
+		{
+			name:   "expired library backups removed, fresh kept",
+			maxAge: time.Hour,
+			files: []cleanupFile{
+				{"app_log_1.log", true},
+				{"app_log_2.log", true},
+				{"app_log_3.log", false},
+			},
+			wantGone: []string{"app_log_1.log", "app_log_2.log"},
+			wantKept: []string{"app_log_3.log"},
+		},
+		{
+			name:   "user files sharing the prefix survive",
+			maxAge: time.Hour,
+			files: []cleanupFile{
+				{"app_log_3.log", true},      // library-produced, expired
+				{"app_log_notes.txt", true},  // user file sharing the prefix
+				{"app_log_backup.zip", true}, // user archive
+				{"app.log", true},            // live log
+			},
+			wantGone: []string{"app_log_3.log"},
+			wantKept: []string{"app_log_notes.txt", "app_log_backup.zip", "app.log"},
+		},
+		{
+			name:   "expired compressed backup removed",
+			maxAge: time.Hour,
+			files: []cleanupFile{
+				{"app_log_4.log.gz", true},
+			},
+			wantGone: []string{"app_log_4.log.gz"},
+		},
+		{
+			name:   "zero maxAge disables cleanup",
+			maxAge: 0,
+			files: []cleanupFile{
+				{"app_log_1.log", true}, // would match any real cutoff
+			},
+			wantKept: []string{"app_log_1.log"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			base := filepath.Join(dir, "app.log")
+			old := time.Now().Add(-24 * time.Hour)
+
+			for _, f := range tt.files {
+				p := filepath.Join(dir, f.name)
+				if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+					t.Fatalf("write %s: %v", f.name, err)
+				}
+				if f.aged {
+					if err := os.Chtimes(p, old, old); err != nil {
+						t.Fatalf("age %s: %v", f.name, err)
+					}
+				}
+			}
+
+			if err := CleanupOldFiles(base, tt.maxAge); err != nil {
+				t.Fatalf("CleanupOldFiles: %v", err)
+			}
+
+			for _, name := range tt.wantGone {
+				if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+					t.Errorf("%s should be removed, stat err = %v", name, err)
+				}
+			}
+			for _, name := range tt.wantKept {
+				if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+					t.Errorf("%s should survive, stat: %v", name, err)
+				}
+			}
+		})
 	}
 }
 

@@ -630,20 +630,41 @@ func initKeywordSlices() {
 	})
 }
 
-// sensitiveKeyCache caches IsSensitiveKey results (key → bool) so repeated field keys —
-// the common case in structured logging, where the same keys are logged on every entry —
-// skip the lowercase pass, both exact-map probes, and the indexed substring scan.
-// The keyword tables are populated at init and never mutated (IsSensitiveKey is a pure function of its input),
-// so entries cannot go stale.
-// Bounded like callerCache to prevent unbounded growth from hostile key sets;
-// the cap favors exact-match keys that repeat, which is the traffic worth caching anyway.
-var (
-	sensitiveKeyCache      sync.Map // string → bool
-	sensitiveKeyCacheCount atomic.Int32
+// sensitiveKeyCacheTable is a direct-mapped slot table caching IsSensitiveKey
+// results (key → bool) so repeated field keys — the common case in structured
+// logging, where the same keys are logged on every entry — skip the lowercase
+// pass, both exact-map probes, and the indexed substring scan.
+// Reads are a single atomic pointer load plus a full string compare; the
+// keyword tables are populated at init and never mutated (IsSensitiveKey is a
+// pure function of its input), so entries cannot go stale.
+// A collision overwrites the slot (the eviction), bounding memory at the slot
+// count: hostile key floods degrade to recompute-per-miss, never to growth.
+// The previous sync.Map probe showed at ~6% of the structured-logging hot path.
+const (
+	sensitiveKeyCacheSlots = 2048
+	// maxCachedSensitiveKeyLen matches the field-key validation limit; longer
+	// keys are computed but never cached (see the store gate in IsSensitiveKey).
+	maxCachedSensitiveKeyLen = 256
 )
 
-// maxSensitiveKeyCacheSize limits the IsSensitiveKey result cache.
-const maxSensitiveKeyCacheSize = 8192
+var sensitiveKeyCacheTable [sensitiveKeyCacheSlots]atomic.Pointer[sensitiveKeyCacheEntry]
+
+// sensitiveKeyCacheEntry stores one cached (key, verdict) pair.
+type sensitiveKeyCacheEntry struct {
+	key   string
+	value bool
+}
+
+// sensitiveKeySlot returns the slot for a key (FNV-1a; field keys are short,
+// so the few-byte hash beats the previous sync.Map traversal on every hit).
+func sensitiveKeySlot(key string) *atomic.Pointer[sensitiveKeyCacheEntry] {
+	h := uint64(14695981039346656037)
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	return &sensitiveKeyCacheTable[(h>>40)&(sensitiveKeyCacheSlots-1)]
+}
 
 // IsSensitiveKey reports whether a key indicates sensitive data,
 // via exact map lookups plus an indexed substring scan for compound keys.
@@ -656,14 +677,16 @@ func IsSensitiveKey(key string) bool {
 
 	// Result cache:
 	// one lock-free probe replaces the scans below for every key repeat (the dominant hot-path case).
-	if cached, ok := sensitiveKeyCache.Load(key); ok {
-		return cached.(bool)
+	slot := sensitiveKeySlot(key)
+	if entry := slot.Load(); entry != nil && entry.key == key {
+		return entry.value
 	}
 	result := isSensitiveKeyUncached(key)
-	if sensitiveKeyCacheCount.Load() < maxSensitiveKeyCacheSize {
-		if _, loaded := sensitiveKeyCache.LoadOrStore(key, result); !loaded {
-			sensitiveKeyCacheCount.Add(1)
-		}
+	// Store only bounded keys: field keys validate at 256 bytes, so anything
+	// longer is pathological (distinct huge keys collide in the same slot
+	// anyway) and retaining it would defeat the table's hard memory bound.
+	if len(key) <= maxCachedSensitiveKeyLen {
+		slot.Store(&sensitiveKeyCacheEntry{key: key, value: result})
 	}
 	return result
 }
