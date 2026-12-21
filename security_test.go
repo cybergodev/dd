@@ -3,6 +3,7 @@ package dd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cybergodev/dd/internal"
 )
@@ -122,31 +124,6 @@ func TestFilterPatternManagement(t *testing.T) {
 	}
 }
 
-func TestInvalidPattern(t *testing.T) {
-	filter := NewEmptySensitiveDataFilter()
-
-	// Try to add invalid pattern
-	err := filter.AddPattern(`[invalid(`)
-	if err == nil {
-		t.Error("Should fail with invalid pattern")
-	}
-}
-
-func TestAddPatternsWithInvalid(t *testing.T) {
-	filter := NewEmptySensitiveDataFilter()
-
-	patterns := []string{
-		`valid_pattern=\w+`,
-		`[invalid(`,
-		`another_valid=\d+`,
-	}
-
-	err := filter.AddPatterns(patterns...)
-	if err == nil {
-		t.Error("Should fail when one pattern is invalid")
-	}
-}
-
 // ============================================================================
 // FIELD VALUE FILTERING TESTS
 // ============================================================================
@@ -243,28 +220,45 @@ func TestFilterFieldValueSubstring(t *testing.T) {
 	}
 }
 
-func TestFilterValueRecursive(t *testing.T) {
+// TestFilterValueRecursiveTracking pins the M-1 changed-flag contract per
+// value shape: scalars never report changed, sensitive keys do, and clean
+// containers come back with changed=false — so processFields can distinguish
+// a real redaction from a rebuilt-but-clean container and skip the copy of a
+// clean value (which used to fire spurious HookOnFilter/audit events).
+func TestFilterValueRecursiveTracking(t *testing.T) {
 	filter := NewSensitiveDataFilter()
+	filter.Enable()
 
 	tests := []struct {
-		name  string
-		value interface{}
+		name    string
+		key     string
+		value   any
+		changed bool
 	}{
-		{"string", "test string"},
-		{"int", 42},
-		{"float", 3.14},
-		{"bool", true},
-		{"nil", nil},
-		{"slice", []int{1, 2, 3}},
-		{"map", map[string]int{"a": 1}},
+		// Scalar fast path: never a redaction.
+		{"int clean key", "count", 42, false},
+		{"float clean key", "ratio", 3.14, false},
+		{"bool clean key", "enabled", true, false},
+		// Sensitive key redacts any scalar.
+		{"int sensitive key", "password", 12345, true},
+		{"bool sensitive key", "api_key", true, true},
+		// Clean containers keep their value; changed must stay false.
+		{"clean map", "request", map[string]any{"path": "/login", "user": "john"}, false},
+		{"clean slice", "tags", []string{"vip", "premium"}, false},
+		// Containers holding sensitive values inside DO report changed.
+		{"map with sensitive leaf", "request", map[string]any{"password": "secret123"}, true},
+		{"slice with sensitive leaf", "tags", []string{"password=secret123"}, true},
+		// Plain string values behave like before: matched -> redacted.
+		{"clean string", "message", "hello world", false},
+		{"sensitive string value", "note", "password=secret123", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := filter.FilterValueRecursive("", tt.value)
-			// Should not panic
-			if result == nil && tt.value != nil {
-				t.Error("FilterValueRecursive should not return nil for non-nil input")
+			_, changed := filter.filterValueRecursiveTracking(tt.key, tt.value)
+			if changed != tt.changed {
+				t.Errorf("filterValueRecursiveTracking(%q, %v) changed = %v, want %v",
+					tt.key, tt.value, changed, tt.changed)
 			}
 		})
 	}
@@ -440,27 +434,6 @@ func TestReDoSAlternationPattern(t *testing.T) {
 	}
 }
 
-func TestReDoSProtection(t *testing.T) {
-	filter := NewSensitiveDataFilter()
-
-	// Create a potentially malicious input that could cause catastrophic backtracking
-	maliciousInput := strings.Repeat("a", 100) + "X"
-
-	start := time.Now()
-	result := filter.Filter(maliciousInput)
-	duration := time.Since(start)
-
-	// Should complete quickly (within timeout)
-	if duration > 500*time.Millisecond {
-		t.Errorf("Filter took too long: %v (possible ReDoS)", duration)
-	}
-
-	// Result should be either filtered or timeout message
-	if result == "" {
-		t.Error("Filter should return a result")
-	}
-}
-
 func TestFilterTimeout(t *testing.T) {
 	filter := NewSensitiveDataFilter()
 
@@ -488,30 +461,62 @@ func TestFilterTimeout(t *testing.T) {
 	}
 }
 
-func TestFilterMaxInputLength(t *testing.T) {
-	filter := NewSensitiveDataFilter()
+// TestFilterWithTimeoutMediumTier drives the medium tier of filterWithTimeout
+// (fastPathThreshold <= len < filterMediumInputThreshold): the synchronous,
+// cancellation-aware path. An already-expired base timeout must count
+// TotalTimeouts and never return the input unfiltered, while a healthy timeout
+// completes with correct redaction and no timeout counted. MatchString is not
+// injectable, so the goroutine-side recover branch cannot be exercised here;
+// semaphore starvation and DD_DEBUG branches are unobservable/flaky and out of scope.
+func TestFilterWithTimeoutMediumTier(t *testing.T) {
+	const mediumLen = 512 // >= fastPathThreshold (100), < filterMediumInputThreshold (10KB)
 
-	// Create input larger than max length
-	largeInput := strings.Repeat("a", 2*1024*1024) // 2MB
-
-	result := filter.Filter(largeInput)
-
-	// The filter should handle large inputs safely
-	resultPreview := result
-	if len(result) > 100 {
-		resultPreview = result[:100] + "..."
-	}
-	t.Logf("Input length: %d, Result length: %d, Result preview: %q", len(largeInput), len(result), resultPreview)
-
-	// Result should be much smaller than input
-	if len(result) >= len(largeInput) {
-		t.Errorf("Result should be smaller than input, got result=%d, input=%d", len(result), len(largeInput))
+	padded := func(msg string) string {
+		return msg + " " + strings.Repeat("x", mediumLen-len(msg)-1)
 	}
 
-	// Filter should handle large input without panic
-	if result == "" {
-		t.Error("Result should not be empty")
-	}
+	t.Run("expired timeout fails closed and counts", func(t *testing.T) {
+		f := newBasicSensitiveDataFilter()
+		// Negative duration: context.WithTimeout detects the expired deadline
+		// synchronously, so ctx is already Done at the entry probe. A tiny
+		// positive timeout (e.g. 1ns) would race the timer callback against
+		// the microsecond-scale scan and flake.
+		f.timeout = -1 * time.Nanosecond
+
+		input := padded("password=secret123")
+		before := f.GetFilterStats().TotalTimeouts
+
+		got := f.Filter(input)
+
+		if got == input {
+			t.Error("expired medium-tier timeout returned the input unfiltered (fail-open)")
+		}
+		if strings.Contains(got, "secret123") {
+			t.Errorf("expired medium-tier timeout leaked the sensitive value: %q", got)
+		}
+		// The post-scan deadline check observes the synchronously expired
+		// context, so the counter must have advanced.
+		if after := f.GetFilterStats().TotalTimeouts; after <= before {
+			t.Errorf("medium-tier timeout counter did not advance: %d -> %d", before, after)
+		}
+	})
+
+	t.Run("healthy timeout completes without counting", func(t *testing.T) {
+		f := newBasicSensitiveDataFilter() // default 50ms base timeout
+		before := f.GetFilterStats().TotalTimeouts
+
+		got := f.Filter(padded("password=secret123"))
+
+		if strings.Contains(got, "secret123") {
+			t.Errorf("medium-tier input not redacted: %q", got)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("expected [REDACTED] in medium-tier result, got: %q", got)
+		}
+		if after := f.GetFilterStats().TotalTimeouts; after != before {
+			t.Errorf("healthy medium-tier input counted timeouts: %d -> %d", before, after)
+		}
+	})
 }
 
 // TestFilterLargeInputBoundaryRedaction guards against the historical chunked
@@ -671,10 +676,13 @@ func TestSecurityMessageSizeLimit(t *testing.T) {
 	}
 }
 
-func TestSecurityFieldFiltering(t *testing.T) {
-	var buf strings.Builder
+// newSecurityRedactionLogger builds a JSON-format logger with the basic
+// sensitive-data filter writing into buf — the shared scaffold for
+// TestSecurityLoggerFieldRedaction's rows.
+func newSecurityRedactionLogger(t *testing.T, buf *strings.Builder) *Logger {
+	t.Helper()
 	config := JSONConfig()
-	config.Targets = []OutputTarget{CustomOutput(&buf)}
+	config.Targets = []OutputTarget{CustomOutput(buf)}
 	config.Security = &SecurityConfig{
 		SensitiveFilter: newBasicSensitiveDataFilter(),
 	}
@@ -683,27 +691,94 @@ func TestSecurityFieldFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
+	return logger
+}
 
-	// Test structured field filtering
-	logger.InfoWith("User login",
-		String("username", "john"),
-		String("password", "secret123"),
-		String("api_key", "sk-1234567890"),
-	)
+// TestSecurityLoggerFieldRedaction consolidates the former
+// TestSecurityFieldFiltering / TestPhoneNumberFieldFiltering /
+// TestDatabaseConnectionFieldFiltering / TestDatabaseConnectionInMessage into
+// one table: each row runs real log calls through the basic filter and pins
+// which substrings must be redacted and which must survive (field names,
+// benign values, and — in basic mode — email addresses).
+func TestSecurityLoggerFieldRedaction(t *testing.T) {
+	tests := []struct {
+		name           string
+		log            func(l *Logger)
+		mustContain    []string
+		mustNotContain []string
+	}{
+		{
+			name: "credential fields",
+			log: func(l *Logger) {
+				l.InfoWith("User login",
+					String("username", "john"),
+					String("password", "secret123"),
+					String("api_key", "sk-1234567890"),
+				)
+			},
+			mustContain:    []string{"john", "[REDACTED]"},
+			mustNotContain: []string{"secret123", "sk-1234567890"},
+		},
+		{
+			name: "phone fields",
+			log: func(l *Logger) {
+				l.InfoWith("User contact",
+					String("username", "john"),
+					String("phone", "+1-415-555-2671"),
+					String("mobile", "13812345678"),
+					String("email", "john@example.com"),
+				)
+			},
+			mustContain: []string{"john", "[REDACTED]",
+				// Email is NOT filtered in basic mode (false-positive risk on
+				// user@host); only the full filter redacts emails.
+				"john@example.com"},
+			mustNotContain: []string{"+1-415-555-2671", "13812345678"},
+		},
+		{
+			name: "database connection fields",
+			log: func(l *Logger) {
+				l.InfoWith("Database connection established",
+					String("location", "localhost"),
+					String("name", "myapp"),
+					String("connection", "mysql://user:pass@localhost:3306/myapp"),
+					String("dsn", "postgresql://admin:secret@db.example.com:5432/production"),
+				)
+			},
+			mustContain:    []string{`"localhost"`, `"myapp"`, "[REDACTED]"},
+			mustNotContain: []string{"mysql://user:pass@localhost:3306/myapp", "postgresql://admin:secret@db.example.com:5432/production"},
+		},
+		{
+			name: "database connection in message",
+			log: func(l *Logger) {
+				l.Info("Connecting to mysql://user:pass@localhost:3306/db")
+				l.Info("Database postgresql://admin:secret@db.example.com:5432/production connected")
+			},
+			mustContain:    []string{"mysql://[REDACTED]", "postgresql://[REDACTED]"},
+			mustNotContain: []string{"mysql://user:pass@localhost:3306/db", "postgresql://admin:secret@db.example.com:5432/production"},
+		},
+	}
 
-	output := buf.String()
-	if !strings.Contains(output, "john") {
-		t.Error("Username should not be filtered")
-	}
-	if strings.Contains(output, "secret123") {
-		t.Error("Password value should be filtered")
-	}
-	if strings.Contains(output, "sk-1234567890") {
-		t.Error("API key value should be filtered")
-	}
-	if !strings.Contains(output, "[REDACTED]") {
-		t.Error("Sensitive fields should be redacted")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf strings.Builder
+			logger := newSecurityRedactionLogger(t, &buf)
+			defer func() { _ = logger.Close() }() // best-effort cleanup
+
+			tt.log(logger)
+
+			output := buf.String()
+			for _, want := range tt.mustContain {
+				if !strings.Contains(output, want) {
+					t.Errorf("output must contain %q, got: %s", want, output)
+				}
+			}
+			for _, banned := range tt.mustNotContain {
+				if strings.Contains(output, banned) {
+					t.Errorf("output must not contain %q, got: %s", banned, output)
+				}
+			}
+		})
 	}
 }
 
@@ -915,48 +990,6 @@ func TestPhoneNumberFiltering(t *testing.T) {
 	}
 }
 
-func TestPhoneNumberFieldFiltering(t *testing.T) {
-	var buf strings.Builder
-	config := JSONConfig()
-	config.Targets = []OutputTarget{CustomOutput(&buf)}
-	config.Security = &SecurityConfig{
-		SensitiveFilter: newBasicSensitiveDataFilter(),
-	}
-
-	logger, err := New(config)
-	if err != nil {
-		t.Fatalf("Failed to create logger: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	// Test phone number field filtering
-	logger.InfoWith("User contact",
-		String("username", "john"),
-		String("phone", "+1-415-555-2671"),
-		String("mobile", "13812345678"),
-		String("email", "john@example.com"),
-	)
-
-	output := buf.String()
-	if !strings.Contains(output, "john") {
-		t.Error("Username should not be filtered")
-	}
-	if strings.Contains(output, "+1-415-555-2671") {
-		t.Error("Phone value should be filtered")
-	}
-	if strings.Contains(output, "13812345678") {
-		t.Error("Mobile value should be filtered")
-	}
-	// Note: Email is NOT filtered in basic mode to avoid false positives on user@host format
-	// Email filtering is only available in full filter mode (NewSensitiveDataFilter)
-	if !strings.Contains(output, "john@example.com") {
-		t.Error("Email should NOT be filtered in basic mode")
-	}
-	if !strings.Contains(output, "[REDACTED]") {
-		t.Error("Sensitive fields should be redacted")
-	}
-}
-
 // ============================================================================
 // DATABASE CONNECTION STRING FILTERING TESTS
 // ============================================================================
@@ -1151,79 +1184,6 @@ func TestDatabaseConnectionFiltering(t *testing.T) {
 				t.Errorf("Expected result to contain %q, got: %s", tt.contains, result)
 			}
 		})
-	}
-}
-
-func TestDatabaseConnectionFieldFiltering(t *testing.T) {
-	var buf strings.Builder
-	config := JSONConfig()
-	config.Targets = []OutputTarget{CustomOutput(&buf)}
-	config.Security = &SecurityConfig{
-		SensitiveFilter: newBasicSensitiveDataFilter(),
-	}
-
-	logger, err := New(config)
-	if err != nil {
-		t.Fatalf("Failed to create logger: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	// Test database connection field filtering
-	logger.InfoWith("Database connection established",
-		String("location", "localhost"),
-		String("name", "myapp"),
-		String("connection", "mysql://user:pass@localhost:3306/myapp"),
-		String("dsn", "postgresql://admin:secret@db.example.com:5432/production"),
-	)
-
-	output := buf.String()
-	if strings.Contains(output, "location") && !strings.Contains(output, "\"localhost\"") {
-		t.Errorf("Location should not be filtered. Output: %s", output)
-	}
-	if strings.Contains(output, "name") && !strings.Contains(output, "\"myapp\"") {
-		t.Errorf("App name should not be filtered. Output: %s", output)
-	}
-	if strings.Contains(output, "mysql://user:pass@localhost:3306/myapp") {
-		t.Error("Connection string should be filtered")
-	}
-	if strings.Contains(output, "postgresql://admin:secret@db.example.com:5432/production") {
-		t.Error("DSN should be filtered")
-	}
-	if !strings.Contains(output, "[REDACTED]") {
-		t.Error("Sensitive fields should be redacted")
-	}
-}
-
-func TestDatabaseConnectionInMessage(t *testing.T) {
-	var buf strings.Builder
-	config := JSONConfig()
-	config.Targets = []OutputTarget{CustomOutput(&buf)}
-	config.Security = &SecurityConfig{
-		SensitiveFilter: newBasicSensitiveDataFilter(),
-	}
-
-	logger, err := New(config)
-	if err != nil {
-		t.Fatalf("Failed to create logger: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	// Test database connection strings in message text
-	logger.Info("Connecting to mysql://user:pass@localhost:3306/db")
-	logger.Info("Database postgresql://admin:secret@db.example.com:5432/production connected")
-
-	output := buf.String()
-	if strings.Contains(output, "mysql://user:pass@localhost:3306/db") {
-		t.Error("MySQL connection string should be filtered in message")
-	}
-	if strings.Contains(output, "postgresql://admin:secret@db.example.com:5432/production") {
-		t.Error("PostgreSQL connection string should be filtered in message")
-	}
-	if !strings.Contains(output, "mysql://[REDACTED]") {
-		t.Error("Should contain redacted MySQL connection")
-	}
-	if !strings.Contains(output, "postgresql://[REDACTED]") {
-		t.Error("Should contain redacted PostgreSQL connection")
 	}
 }
 
@@ -1429,50 +1389,180 @@ func TestTruncationWithNoSensitiveDataAtBoundary(t *testing.T) {
 	}
 }
 
+// TestTruncateAtRuneBoundaryMultibyte pins the cut-retreat loop of
+// truncateAtRuneBoundary: when the cut lands inside a multibyte rune, it must
+// retreat to the rune start so the retained prefix never ends in a dangling
+// UTF-8 sequence, while sensitive data in the kept region stays redacted.
+func TestTruncateAtRuneBoundaryMultibyte(t *testing.T) {
+	// "日志记录" is 3 bytes per rune, so cut offsets ≢0 (mod 3) land inside a
+	// rune and must retreat; 😀 covers the 4-byte case.
+	t.Run("unit retreats to rune start", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			cut   int
+			want  string
+		}{
+			{"ascii cut unchanged", "abcDEF", 3, "abc"},
+			{"cut at rune start stays", "日志记录", 3, "日"},
+			{"cut inside rune retreats", "日志记录", 4, "日"},
+			{"cut at first continuation byte", "日志记录", 1, ""},
+			{"emoji 4-byte rune", "a😀b", 2, "a"},
+			{"cut at len returns whole", "日志", 6, "日志"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if got := truncateAtRuneBoundary(tt.input, tt.cut); got != tt.want {
+					t.Errorf("truncateAtRuneBoundary(%q, %d) = %q, want %q", tt.input, tt.cut, got, tt.want)
+				}
+			})
+		}
+	})
+
+	const marker = "... [TRUNCATED FOR SECURITY]"
+	prefixBefore := func(t *testing.T, result string) string {
+		t.Helper()
+		idx := strings.LastIndex(result, marker)
+		if idx < 0 {
+			t.Fatalf("expected truncation marker in result, got: %q", result)
+		}
+		return result[:idx]
+	}
+
+	t.Run("filter direct truncation cut lands mid-rune", func(t *testing.T) {
+		f := newBasicSensitiveDataFilter()
+		f.maxInputLength = 1000 // 1000-18 ≡ 1 (mod 3): input[1000] is a continuation byte
+
+		// Token entirely in the kept region; the boundary region [488:end]
+		// holds only CJK padding, so the direct branch truncates at
+		// maxInputLength and the post-truncation pass redacts the token.
+		input := "password=secret123" + strings.Repeat("日志记录", 100)
+		if utf8.RuneStart(input[f.maxInputLength]) {
+			t.Fatalf("setup: byte at cut %d must land inside a multibyte rune", f.maxInputLength)
+		}
+
+		result := f.Filter(input)
+		prefix := prefixBefore(t, result)
+
+		if !utf8.ValidString(prefix) {
+			t.Errorf("truncated prefix ends in a dangling UTF-8 sequence: %q", prefix[max(0, len(prefix)-4):])
+		}
+		if len(prefix) > f.maxInputLength {
+			t.Errorf("truncated prefix length %d exceeds maxInputLength %d", len(prefix), f.maxInputLength)
+		}
+		if strings.Contains(result, "secret123") {
+			t.Errorf("sensitive token survived truncation + filtering: %q", result)
+		}
+		if !strings.Contains(result, "[REDACTED]") {
+			t.Errorf("sensitive token not redacted in truncated output: %q", result)
+		}
+	})
+
+	t.Run("filter boundary-region cut lands mid-rune", func(t *testing.T) {
+		f := newBasicSensitiveDataFilter()
+		f.maxInputLength = 1002 // boundaryStart = 490 ≡ 1 (mod 3): mid-rune cut
+
+		// Token inside the boundary region [490:end] → the boundary branch
+		// filters the region and rebuilds with cut = boundaryStart, whose
+		// retreat loop must also fire. The retained prefix (input[:489]) is
+		// rune-aligned; the region slice itself intentionally starts with the
+		// tail bytes of a rune, so UTF-8 validity is only pinned for the
+		// direct branch above, not for the rebuilt interior.
+		input := strings.Repeat("日志记录", 52) + "password=secret123" + strings.Repeat("日志记录", 50)
+		boundaryStart := f.maxInputLength - boundaryCheckSize
+		if utf8.RuneStart(input[boundaryStart]) {
+			t.Fatalf("setup: boundary cut %d must land inside a multibyte rune", boundaryStart)
+		}
+
+		result := f.Filter(input)
+
+		if !strings.Contains(result, marker) {
+			t.Errorf("expected truncation marker in result: %q", result)
+		}
+		if strings.Contains(result, "secret123") {
+			t.Errorf("sensitive token in the boundary region survived filtering: %q", result)
+		}
+		if !strings.Contains(result, "[REDACTED]") {
+			t.Errorf("boundary region not redacted: %q", result)
+		}
+	})
+}
+
 // ============================================================================
 // SECURITY PRESET CONFIGURATION TESTS
 // ============================================================================
 
-func TestSecurityPresetConfigs(t *testing.T) {
-	// One table-driven test replacing TestHealthcareConfig / TestFinancialConfig
-	// / TestGovernmentConfig, which each duplicated the same "assert preset
-	// non-nil + filter enabled, then range inputs and assert redaction" shape.
+// TestSecurityPresetSurface consolidates the preset-constructor coverage of
+// the former TestSecurityPresetConfigs / TestPresetConfigsHaveMaxWriters /
+// TestSecurityLevelPresets / TestSecurityConfigForLevel into one table: every
+// shipped preset — the industry constructors, DefaultSecurityConfig and
+// SecurityConfigForLevel across all five levels — must yield a usable config
+// (positive size and writer limits, an enabled filter except Development's
+// contract-mandated nil), and each preset must redact its domain tokens plus
+// the shared credential baseline.
+func TestSecurityPresetSurface(t *testing.T) {
 	type filterCase struct {
 		name             string
 		input            string
 		shouldNotContain string
 	}
 
+	// Password redaction is common to the basic, full and extras-extended
+	// pattern sets, so it doubles as a baseline case for every filtered preset.
+	credentialBaseline := []filterCase{
+		{"password baseline", "password=secret123", "secret123"},
+	}
+
 	presets := []struct {
-		name   string
-		config *SecurityConfig
-		cases  []filterCase
+		name      string
+		config    *SecurityConfig
+		filterNil bool // Development explicitly ships no filter
+		cases     []filterCase
 	}{
-		{"HealthcareConfig", HealthcareConfig(), []filterCase{
+		{"HealthcareConfig", HealthcareConfig(), false, []filterCase{
 			{"NPI with context", "provider_id=1234567890", "1234567890"},
 			{"MRN with context", "mrn=PATIENT123456", "PATIENT123456"},
 			{"Patient ID with context", "patient_id=AB12345678", "AB12345678"},
 			{"password in healthcare", "password=healthsecret123", "healthsecret123"},
 		}},
-		{"FinancialConfig", FinancialConfig(), []filterCase{
+		{"FinancialConfig", FinancialConfig(), false, []filterCase{
 			{"CVV with context", "cvv=123", "123"},
 			{"account number with context", "account_number=12345678901", "12345678901"},
 			{"bank account with context", "bank_account=98765432100", "98765432100"},
 			{"credit card in financial", "card=4532-0151-1283-0366", "4532-0151-1283-0366"},
 			{"password in financial", "password=financesecret", "financesecret"},
 		}},
-		{"GovernmentConfig", GovernmentConfig(), []filterCase{
+		{"GovernmentConfig", GovernmentConfig(), false, []filterCase{
 			{"passport with context", "passport_number=123456789", "123456789"},
 			{"driver license with context", "driver_license=AB1234567", "AB1234567"},
 			{"case number with context", "case_number=CASE12345", "CASE12345"},
 			{"password in government", "password=govsecret", "govsecret"},
 		}},
+		{"DefaultSecurityConfig", DefaultSecurityConfig(), false, credentialBaseline},
+		{"SecurityConfigForLevel(Development)", SecurityConfigForLevel(SecurityLevelDevelopment), true, nil},
+		{"SecurityConfigForLevel(Basic)", SecurityConfigForLevel(SecurityLevelBasic), false, credentialBaseline},
+		{"SecurityConfigForLevel(Standard)", SecurityConfigForLevel(SecurityLevelStandard), false, credentialBaseline},
+		{"SecurityConfigForLevel(Strict)", SecurityConfigForLevel(SecurityLevelStrict), false, credentialBaseline},
+		{"SecurityConfigForLevel(Paranoid)", SecurityConfigForLevel(SecurityLevelParanoid), false, credentialBaseline},
 	}
 
 	for _, p := range presets {
 		t.Run(p.name, func(t *testing.T) {
 			if p.config == nil {
 				t.Fatalf("%s should not return nil", p.name)
+			}
+			if p.config.MaxMessageSize <= 0 {
+				t.Errorf("%s should have MaxMessageSize > 0", p.name)
+			}
+			if p.config.MaxWriters <= 0 {
+				t.Errorf("%s should have MaxWriters > 0", p.name)
+			}
+			if p.filterNil {
+				// Development disables filtering by contract: config present, filter nil.
+				if p.config.SensitiveFilter != nil {
+					t.Errorf("%s should ship no sensitive filter, got one", p.name)
+				}
+				return
 			}
 			if p.config.SensitiveFilter == nil {
 				t.Fatalf("%s should have a sensitive filter", p.name)
@@ -1597,30 +1687,6 @@ func filterCacheLen(f *SensitiveDataFilter) (n int) {
 	return n
 }
 
-func TestPresetConfigsHaveMaxWriters(t *testing.T) {
-	configs := []struct {
-		name   string
-		config *SecurityConfig
-	}{
-		{"HealthcareConfig", HealthcareConfig()},
-		{"FinancialConfig", FinancialConfig()},
-		{"GovernmentConfig", GovernmentConfig()},
-		{"SecurityConfigForLevel(Standard)", SecurityConfigForLevel(SecurityLevelStandard)},
-		{"DefaultSecurityConfig", DefaultSecurityConfig()},
-	}
-
-	for _, tc := range configs {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.config.MaxWriters <= 0 {
-				t.Errorf("%s should have MaxWriters > 0", tc.name)
-			}
-			if tc.config.MaxMessageSize <= 0 {
-				t.Errorf("%s should have MaxMessageSize > 0", tc.name)
-			}
-		})
-	}
-}
-
 // boomStringer is a fmt.Stringer whose String method panics — simulating a
 // misbehaving user type inside a logged structure.
 type boomStringer struct{}
@@ -1647,6 +1713,51 @@ func TestFilterValueRecursiveStringerPanicFailClosed(t *testing.T) {
 		t.Errorf("fail-open redaction bypass: sensitive field leaked around panicking Stringer: %q", rendered)
 	}
 }
+
+// TestFilterValueRecursiveStringerAndErrorFastPathFiltered pins the AD-002 M2
+// fix: the Stringer/error render fast path must still run pattern filtering,
+// so credentials emitted by a healthy Stringer or error cannot bypass
+// redaction, while clean rendered text passes through unchanged.
+func TestFilterValueRecursiveStringerAndErrorFastPathFiltered(t *testing.T) {
+	filter := DefaultSecurityConfig().SensitiveFilter
+
+	v := filter.FilterValueRecursive("note", credLeakStringer{})
+	if s := fmt.Sprint(v); strings.Contains(s, "sup3rs3cret") {
+		t.Fatalf("credentials leaked through Stringer fast path: %s", s)
+	}
+
+	v2 := filter.FilterValueRecursive("conn_err", errors.New("dsn=postgres://admin:sup3rs3cret@db/pay"))
+	if s := fmt.Sprint(v2); strings.Contains(s, "sup3rs3cret") {
+		t.Fatalf("credentials leaked through error fast path: %s", s)
+	}
+	if s := fmt.Sprint(v2); !strings.Contains(s, "dsn=") {
+		t.Fatalf("error rendering lost by the sweep: %s", s)
+	}
+	// A rendering with no pattern-matching shape passes through as its message
+	// text — the sweep decides by pattern, it does not blank every error.
+	v2b := filter.FilterValueRecursive("conn_err", errors.New("connection refused"))
+	if s := fmt.Sprint(v2b); s != "connection refused" {
+		t.Fatalf("benign error message altered: %q", s)
+	}
+
+	v3 := filter.FilterValueRecursive("note", cleanRenderStringer{})
+	if s := fmt.Sprint(v3); s != "plain renderable text" {
+		t.Fatalf("clean Stringer value altered: %q", s)
+	}
+}
+
+// credLeakStringer renders an embedded credential DSN — the shape of a
+// healthy Stringer whose output happens to contain secrets.
+type credLeakStringer struct{}
+
+func (credLeakStringer) String() string {
+	return "mysql://admin:sup3rs3cret@db.prod:3306/paydb"
+}
+
+// cleanRenderStringer renders text without sensitive content.
+type cleanRenderStringer struct{}
+
+func (cleanRenderStringer) String() string { return "plain renderable text" }
 
 // TestCredentialKeywordPreGateSeparatorForms pins that the digit-less
 // separator spellings of credential keywords reach the regex filter. The
@@ -1769,6 +1880,23 @@ func TestSensitiveDataFilterBoundary(t *testing.T) {
 		}
 	})
 
+	t.Run("AddPattern invalid regex", func(t *testing.T) {
+		// Former standalone TestInvalidPattern.
+		f := NewSensitiveDataFilter()
+		if err := f.AddPattern(`[invalid(`); !errors.Is(err, ErrInvalidPattern) {
+			t.Errorf("AddPattern(invalid regex) = %v, want ErrInvalidPattern", err)
+		}
+	})
+
+	t.Run("AddPatterns fails on first invalid pattern", func(t *testing.T) {
+		// Former standalone TestAddPatternsWithInvalid.
+		f := NewSensitiveDataFilter()
+		err := f.AddPatterns(`valid_pattern=\w+`, `[invalid(`, `another_valid=\d+`)
+		if !errors.Is(err, ErrPatternFailed) || !errors.Is(err, ErrInvalidPattern) {
+			t.Errorf("AddPatterns(one invalid) = %v, want ErrPatternFailed wrapping ErrInvalidPattern", err)
+		}
+	})
+
 	t.Run("AddPatterns skips empty", func(t *testing.T) {
 		f := NewSensitiveDataFilter()
 		initial := f.PatternCount()
@@ -1799,36 +1927,6 @@ func TestSensitiveDataFilterBoundary(t *testing.T) {
 			t.Errorf("PatternCount() after Clear = %d, want 0", f.PatternCount())
 		}
 	})
-}
-
-// TestSecurityLevelPresets pins the two shipped security presets as usable,
-// non-empty configurations.
-func TestSecurityLevelPresets(t *testing.T) {
-	tests := []struct {
-		name   string
-		config *SecurityConfig
-	}{
-		{"Standard", SecurityConfigForLevel(SecurityLevelStandard)},
-		{"Default", DefaultSecurityConfig()},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := tt.config
-			if cfg == nil {
-				t.Fatal("Config should not be nil")
-			}
-			if cfg.MaxMessageSize <= 0 {
-				t.Error("MaxMessageSize should be positive")
-			}
-			if cfg.MaxWriters <= 0 {
-				t.Error("MaxWriters should be positive")
-			}
-			if cfg.SensitiveFilter == nil {
-				t.Error("SensitiveFilter should not be nil")
-			}
-		})
-	}
 }
 
 // TestFilterPerformanceMetrics pins the filter performance counters: totals,
@@ -1991,38 +2089,6 @@ func TestSecurityLevelString(t *testing.T) {
 		t.Run(tt.expected, func(t *testing.T) {
 			if got := tt.level.String(); got != tt.expected {
 				t.Errorf("SecurityLevel(%d).String() = %q, want %q", tt.level, got, tt.expected)
-			}
-		})
-	}
-}
-
-// TestSecurityConfigForLevel pins SecurityConfigForLevel producing usable
-// configs for every non-development level.
-func TestSecurityConfigForLevel(t *testing.T) {
-	tests := []struct {
-		name  string
-		level SecurityLevel
-		nilOK bool // whether nil SecurityConfig is acceptable
-	}{
-		{"Development", SecurityLevelDevelopment, true},
-		{"Basic", SecurityLevelBasic, false},
-		{"Standard", SecurityLevelStandard, false},
-		{"Strict", SecurityLevelStrict, false},
-		{"Paranoid", SecurityLevelParanoid, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := SecurityConfigForLevel(tt.level)
-			if tt.nilOK {
-				// Development may return nil filter
-				return
-			}
-			if cfg == nil {
-				t.Fatalf("SecurityConfigForLevel(%v) returned nil", tt.level)
-			}
-			if cfg.MaxMessageSize <= 0 {
-				t.Error("MaxMessageSize should be positive")
 			}
 		})
 	}
@@ -2197,4 +2263,392 @@ func TestFilterCacheStagingAfterPatternMutation(t *testing.T) {
 	if got := filter.Filter(msg); !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("after AddPattern: got %q, want redaction — stale cache reused", got)
 	}
+}
+
+// ============================================================================
+// FUZZ TARGETS
+// ============================================================================
+
+// FuzzSanitizeControlChars tests the control character sanitization with random inputs.
+func FuzzSanitizeControlChars(f *testing.F) {
+	// Seed corpus with known test cases
+	f.Add("hello world")
+	f.Add("hello\nworld")
+	f.Add("hello\rworld")
+	f.Add("hello\tworld")
+	f.Add("test\x00null")
+	f.Add("\x1b[31mcolor\x1b[0m")
+	f.Add("\u200Bzero-width")
+	f.Add("\u202Ertl-override")
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, input string) {
+		result := internal.SanitizeControlChars(input)
+
+		// Result should never contain raw control characters (except tab)
+		for i, r := range result {
+			if r < 32 && r != '\t' {
+				t.Errorf("Result contains unescaped control character at index %d: %d", i, r)
+			}
+		}
+
+		// Result should never contain ANSI escape sequences
+		if strings.Contains(result, "\x1b[") {
+			t.Error("Result should not contain ANSI CSI sequences")
+		}
+		if strings.Contains(result, "\x1b]") {
+			t.Error("Result should not contain ANSI OSC sequences")
+		}
+
+		// Result should never contain null bytes
+		if strings.Contains(result, "\x00") {
+			t.Error("Result should not contain null bytes")
+		}
+
+		// Result should never contain Unicode control characters
+		if strings.ContainsAny(result, "\u200B\u200C\u200D\u200E\u200F\u2028\u2029\u202A\u202B\u202C\u202D\u202E\uFEFF") {
+			t.Error("Result should not contain Unicode control characters")
+		}
+
+		// Result should not panic or crash
+		_ = len(result)
+	})
+}
+
+// FuzzValidateAndSecurePath tests path validation with random inputs.
+func FuzzValidateAndSecurePath(f *testing.F) {
+	// Seed corpus with valid and invalid paths
+	f.Add("logs/app.log")
+	f.Add("../etc/passwd")
+	f.Add("test\x00.log")
+	f.Add("%2e%2e%2fsecret")
+	f.Add("")
+	f.Add("normal_file.txt")
+	f.Add("/var/log/application.log")
+
+	f.Fuzz(func(t *testing.T, path string) {
+		// Limit path length to avoid excessive memory usage
+		if len(path) > 4096 {
+			path = path[:4096]
+		}
+
+		result, err := internal.ValidateAndSecurePath(
+			path, 4096,
+			ErrEmptyFilePath,
+			ErrNullByte,
+			ErrPathTooLong,
+			ErrPathTraversal,
+			ErrInvalidPath,
+			ErrOverlongEncoding,
+		)
+
+		if err != nil {
+			// Error is expected for malicious paths
+			return
+		}
+
+		// If no error, result should be a clean path
+		if result == "" && path != "" {
+			t.Error("Non-empty valid path should return non-empty result")
+		}
+
+		// Result should not contain null bytes
+		if strings.Contains(result, "\x00") {
+			t.Error("Validated path should not contain null bytes")
+		}
+
+		// Result should not contain path traversal
+		if strings.Contains(result, "..") {
+			t.Error("Validated path should not contain path traversal")
+		}
+	})
+}
+
+// FuzzSensitiveDataFilter tests the sensitive data filter with random inputs.
+func FuzzSensitiveDataFilter(f *testing.F) {
+	// Initialize patterns
+	internal.InitPatterns()
+
+	// Create filter
+	filter := newBasicSensitiveDataFilter()
+
+	// Seed corpus with various inputs
+	f.Add("hello world")
+	f.Add("password=secret123")
+	f.Add("api_key=sk-1234567890abcdef")
+	f.Add("card=4532-0151-1283-0366")
+	f.Add("email=test@example.com")
+	f.Add("phone=+1-415-555-2671")
+	f.Add("")
+	f.Add(strings.Repeat("a", 10000)) // Large input
+
+	f.Fuzz(func(t *testing.T, input string) {
+		// Limit input size to avoid timeout
+		if len(input) > 100000 {
+			input = input[:100000]
+		}
+
+		result := filter.Filter(input)
+
+		// Result should not be empty unless input was filtered to nothing
+		if result == "" && len(input) > 0 {
+			// This is acceptable for inputs that are entirely sensitive data
+			return
+		}
+
+		// Result should not contain common sensitive data patterns
+		// Note: We don't check for the actual sensitive values because they may
+		// appear in benign contexts. We just ensure the function doesn't panic.
+
+		// Most importantly, the function should not panic
+		_ = len(result)
+	})
+}
+
+// FuzzFilterFieldValue tests field value filtering with random key-value pairs.
+func FuzzFilterFieldValue(f *testing.F) {
+	filter := newBasicSensitiveDataFilter()
+
+	// Seed corpus
+	f.Add("username", "john_doe")
+	f.Add("password", "secret123")
+	f.Add("api_key", "sk-test123")
+	f.Add("normal_field", "normal_value")
+	f.Add("", "")
+	f.Add("count", "12345")
+
+	f.Fuzz(func(t *testing.T, key, value string) {
+		// Limit input size
+		if len(key) > 256 {
+			key = key[:256]
+		}
+		if len(value) > 10000 {
+			value = value[:10000]
+		}
+
+		result := filter.FilterFieldValue(key, value)
+
+		// Sensitive keys must always be fully redacted: FilterFieldValue returns
+		// "[REDACTED]" whenever IsSensitiveKey(key) holds and the value is a
+		// string, so this is a deterministic invariant, not a heuristic.
+		if internal.IsSensitiveKey(key) {
+			if str, ok := result.(string); ok && str != "[REDACTED]" {
+				t.Errorf("sensitive key %q was not redacted: %q", key, str)
+			}
+		}
+
+		// Function should not panic
+		_ = result
+	})
+}
+
+// ============================================================================
+// VALUE-SHAPE COVERAGE REGRESSION TESTS
+//
+// The filtering pre-pass historically tripped only on FieldTypeString values
+// and IsComplexValue Any-kind values, which let several real-world shapes skip
+// the pattern sweep entirely: a plain string boxed in dd.Any, error/Stringer
+// renderings, pointer dereferences, named string types, and []byte content.
+// These tests pin that every shape now reaches the sweep, on both the direct
+// filter units and the end-to-end logger path.
+// ============================================================================
+
+// namedSQLValue mirrors the common `type X string` idiom that carries
+// credentials-shaped text (a raw query, a DSN fragment).
+type namedSQLValue string
+
+type namedTokenCount int32
+
+func (n namedTokenCount) String() string { return "password=hunter2-count" }
+
+type secretStringer struct{}
+
+func (secretStringer) String() string { return "connect ok: password=hunter2" }
+
+func TestFilterNamedStringSweptRecursive(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+
+	got, changed := filter.filterValueRecursiveTracking("sql", namedSQLValue("SELECT 1; password='hunter2'"))
+	if !changed {
+		t.Fatalf("named string value not reported as redacted: %v", got)
+	}
+	if s, ok := got.(string); !ok || strings.Contains(s, "hunter2") {
+		t.Errorf("named string leaked secret: %v", got)
+	}
+}
+
+func TestFilterScalarStringerSweptRecursive(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+
+	got, changed := filter.filterValueRecursiveTracking("counter", namedTokenCount(7))
+	if !changed {
+		t.Fatalf("named scalar Stringer rendering not swept: %v", got)
+	}
+	if s, ok := got.(string); !ok || strings.Contains(s, "hunter2") {
+		t.Errorf("Stringer rendering leaked secret: %v", got)
+	}
+}
+
+func TestFilterByteSliceSweptRecursive(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+
+	t.Run("raw text secret in bytes", func(t *testing.T) {
+		got, changed := filter.filterValueRecursiveTracking("dump", []byte("payload password=hunter2 tail"))
+		if !changed {
+			t.Fatalf("raw []byte secret not swept: %v", got)
+		}
+		if s, ok := got.(string); !ok || strings.Contains(s, "hunter2") {
+			t.Errorf("[]byte raw secret leaked: %v", got)
+		}
+	})
+
+	t.Run("base64-rendered secret in bytes", func(t *testing.T) {
+		// "4532015112830366" is valid base64 AND a card-number match: bytes that
+		// encode to it are exactly what a JSON encoder emits for this shape.
+		blob, err := base64.StdEncoding.DecodeString("4532015112830366")
+		if err != nil {
+			t.Fatalf("test precondition broken: %v", err)
+		}
+		got, changed := filter.filterValueRecursiveTracking("blob", blob)
+		if !changed {
+			t.Fatalf("base64-rendered []byte secret not swept: %v", got)
+		}
+		if s, ok := got.(string); !ok || strings.Contains(s, "4532015112830366") {
+			t.Errorf("[]byte base64 secret leaked: %v", got)
+		}
+	})
+}
+
+func TestFilterMapKeyRedactedRecursive(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+
+	m := map[string]string{"4532015112830366": "primary card", "label": "ok"}
+	got, changed := filter.filterValueRecursiveTracking("cards", m)
+	if !changed {
+		t.Fatalf("secret-bearing map key not reported as redacted: %v", got)
+	}
+	out, ok := got.(map[string]any)
+	if !ok {
+		t.Fatalf("= %T, want map[string]any", got)
+	}
+	if _, leaked := out["4532015112830366"]; leaked {
+		t.Errorf("secret survived as a map key: %v", out)
+	}
+	if out["label"] != "ok" {
+		t.Errorf("clean key/value pair corrupted: %v", out)
+	}
+	if _, redacted := out["[REDACTED]"]; !redacted && !keyWasRedacted(out) {
+		t.Errorf("redacted key missing from output: %v", out)
+	}
+}
+
+func keyWasRedacted(out map[string]any) bool {
+	for k := range out {
+		if strings.Contains(k, "[REDACTED]") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestFilterValueShapesEndToEnd drives the shapes through a real logger so the
+// pre-pass gate (not just the recursive walk) is covered.
+func TestFilterValueShapesEndToEnd(t *testing.T) {
+	tests := []struct {
+		name string
+		log  func(l *Logger)
+	}{
+		{"any plain string", func(l *Logger) {
+			l.InfoWith("memo", Any("blob", "password=hunter2"))
+		}},
+		{"error value", func(l *Logger) {
+			l.ErrorWith("db failed", Any("err", errors.New("dsn=postgres://admin:hunter2@db/pay")))
+		}},
+		{"stringer struct", func(l *Logger) {
+			l.InfoWith("conn", Any("detail", secretStringer{}))
+		}},
+		{"named string", func(l *Logger) {
+			l.InfoWith("query", Any("sql", namedSQLValue("SELECT 1; password='hunter2'")))
+		}},
+		{"string pointer", func(l *Logger) {
+			ptrSecret := "password=hunter2"
+			l.InfoWith("ptr", Any("memo", &ptrSecret))
+		}},
+		{"named scalar stringer", func(l *Logger) {
+			l.InfoWith("stat", Any("counter", namedTokenCount(7)))
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf strings.Builder
+			logger := newSecurityRedactionLogger(t, &buf)
+			defer func() { _ = logger.Close() }() // best-effort cleanup
+
+			tt.log(logger)
+
+			if out := buf.String(); strings.Contains(out, "hunter2") {
+				t.Errorf("secret leaked in output: %s", out)
+			}
+			if out := buf.String(); !strings.Contains(out, "[REDACTED]") {
+				t.Errorf("redaction marker missing from output: %s", out)
+			}
+		})
+	}
+}
+
+// TestFilterBudgetPreflightWideContainer pins the wide-container preflight: a
+// slice wider than the whole element budget degrades whole instead of paying
+// the full-length result allocation for a partial walk.
+func TestFilterBudgetPreflightWideContainer(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+
+	wide := make([]int, maxFilterElements+1)
+	got, changed := filter.filterValueRecursiveTracking("nums", wide)
+	if !changed || got != "[FILTER_LIMIT_EXCEEDED]" {
+		t.Fatalf("wide slice = %v (changed %v), want whole-container placeholder", got, changed)
+	}
+}
+
+// TestFilterHiddenCharSmuggling pins the pre-scan normalization: control bytes
+// the render-time sanitizer deletes (or visibly escapes) must not be able to
+// split a credential keyword from its value and dodge the patterns.
+func TestFilterHiddenCharSmuggling(t *testing.T) {
+	filter := newBasicSensitiveDataFilter()
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"null between keyword and separator", "password\x00=hunter2"},
+		{"DEL between keyword and separator", "password\x7f=hunter2"},
+		{"ANSI escape between keyword and value", "password\x1b[31m=hunter2"},
+		{"BOM between keyword and separator", "password\xef\xbb\xbf=hunter2"},
+		{"zero-width space between keyword and value", "password\xe2\x80\x8bhunter2"},
+		{"null inside keyword", "pass\x00word=hunter2"},
+		{"other control collapsed to separator", "password\x01hunter2"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := filter.Filter(tt.input)
+			if strings.Contains(got, "hunter2") {
+				t.Errorf("smuggled secret survived %q: %q", tt.input, got)
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("redaction marker missing: %q", got)
+			}
+		})
+	}
+
+	t.Run("no-match returns input byte-identical", func(t *testing.T) {
+		input := "plain message\twith tabs\nand newlines"
+		if got := filter.Filter(input); got != input {
+			t.Errorf("clean input changed: %q -> %q", input, got)
+		}
+		input = "value\x00\x7f kept when no pattern matches"
+		if got := filter.Filter(input); got != input {
+			t.Errorf("unmatched input with hidden bytes changed: %q -> %q", input, got)
+		}
+	})
 }

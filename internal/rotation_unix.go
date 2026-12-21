@@ -19,3 +19,18 @@ func isHardlink(file *os.File) (bool, error) {
 	// nlink > 1 means the file has multiple hard links
 	return stat.Nlink > 1, nil
 }
+
+// SyncDir fsyncs a directory, making a completed rename (backup rotation)
+// durable; POSIX only, Windows callers get a no-op stub. Opened O_RDONLY —
+// directories cannot be opened for writing on Linux.
+func SyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open dir: %w", err)
+	}
+	defer func() { _ = d.Close() }() // best-effort cleanup on defer
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync dir: %w", err)
+	}
+	return nil
+}

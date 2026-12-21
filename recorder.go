@@ -26,6 +26,10 @@ type LogEntry struct {
 // LoggerRecorder captures log entries for testing.
 // Writer() supplies an io.Writer for use as a logger output.
 // Thread-safe for concurrent use.
+//
+// MEMORY: every captured entry (raw output, fields, parsed values) is retained
+// for the lifetime of the recorder — there is no cap or compaction. This is a
+// testing utility; do not attach it to a long-running service logger.
 type LoggerRecorder struct {
 	mu      sync.Mutex
 	entries []LogEntry

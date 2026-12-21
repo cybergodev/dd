@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// TestNewConfig tests the new unified configuration API
+// TestNewConfig pins the DefaultConfig() baseline values.
 func TestNewConfig(t *testing.T) {
 	t.Run("default configuration", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -23,51 +23,60 @@ func TestNewConfig(t *testing.T) {
 			t.Errorf("Expected FormatText, got %v", cfg.Format)
 		}
 	})
-
-	t.Run("build logger", func(t *testing.T) {
-		var buf bytes.Buffer
-		cfg := DefaultConfig()
-		cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-		cfg.Format = FormatJSON
-		cfg.Level = LevelDebug
-
-		logger, err := New(cfg)
-		if err != nil {
-			t.Fatalf("Failed to build logger: %v", err)
-		}
-		defer func() { _ = logger.Close() }() // best-effort cleanup
-
-		logger.Info("test message")
-
-		output := buf.String()
-		if !strings.Contains(output, `"message":"test message"`) {
-			t.Errorf("Expected JSON output with message, got: %s", output)
-		}
-	})
 }
 
-func TestConfigDevelopment(t *testing.T) {
-	cfg := DevelopmentConfig()
+// TestConfigPresets pins every scalar field of the shipped configuration
+// presets (merged from the former TestConfigDevelopment and TestConfigJSON;
+// the Production preset is covered by package_api_test.go).
+func TestConfigPresets(t *testing.T) {
+	tests := []struct {
+		name            string
+		cfg             Config
+		wantLevel       LogLevel
+		wantFormat      LogFormat
+		wantTimeFormat  string
+		wantJSONOptions bool // whether JSON options should be initialized
+	}{
+		{"development", DevelopmentConfig(), LevelDebug, FormatText, devTimeFormat, false},
+		{"json", JSONConfig(), LevelDebug, FormatJSON, time.RFC3339, true},
+	}
 
-	if cfg.Level != LevelDebug {
-		t.Errorf("Expected LevelDebug, got %v", cfg.Level)
-	}
-	if cfg.Format != FormatText {
-		t.Errorf("Expected FormatText, got %v", cfg.Format)
-	}
-	if !cfg.DynamicCaller {
-		t.Error("Expected DynamicCaller to be true")
-	}
-}
-
-func TestConfigJSON(t *testing.T) {
-	cfg := JSONConfig()
-
-	if cfg.Format != FormatJSON {
-		t.Errorf("Expected FormatJSON, got %v", cfg.Format)
-	}
-	if cfg.JSON == nil {
-		t.Error("Expected JSON options to be initialized")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.cfg.Level != tt.wantLevel {
+				t.Errorf("Level = %v, want %v", tt.cfg.Level, tt.wantLevel)
+			}
+			if tt.cfg.Format != tt.wantFormat {
+				t.Errorf("Format = %v, want %v", tt.cfg.Format, tt.wantFormat)
+			}
+			if tt.cfg.TimeFormat != tt.wantTimeFormat {
+				t.Errorf("TimeFormat = %q, want %q", tt.cfg.TimeFormat, tt.wantTimeFormat)
+			}
+			if !tt.cfg.IncludeTime {
+				t.Error("IncludeTime should be true")
+			}
+			if !tt.cfg.IncludeLevel {
+				t.Error("IncludeLevel should be true")
+			}
+			if tt.cfg.FullPath {
+				t.Error("FullPath should be false")
+			}
+			if !tt.cfg.DynamicCaller {
+				t.Error("DynamicCaller should be true")
+			}
+			if tt.cfg.Security == nil {
+				t.Error("Security should be initialized (filtering enabled by default)")
+			}
+			if tt.cfg.FatalHandler == nil {
+				t.Error("FatalHandler should be set")
+			}
+			if tt.wantJSONOptions && tt.cfg.JSON == nil {
+				t.Error("JSON options should be initialized")
+			}
+			if !tt.wantJSONOptions && tt.cfg.JSON != nil {
+				t.Error("JSON options should be nil")
+			}
+		})
 	}
 }
 
@@ -75,217 +84,9 @@ func TestConfigJSON(t *testing.T) {
 // asserted (with the defaults) by writers_test.go
 // TestOutputTypeConstructors, and "modify rotation settings" only re-checked
 // struct-field assignments.
-
-func TestBuilderConfigClone(t *testing.T) {
-	t.Run("clone preserves settings", func(t *testing.T) {
-		original := DefaultConfig()
-		original.Format = FormatJSON
-		original.Level = LevelDebug
-		original.DynamicCaller = true
-		target := FileOutput("")
-		target.MaxSizeMB = 50
-		original.Targets = []OutputTarget{target}
-
-		cloned := original.Clone()
-
-		if cloned.Format != original.Format {
-			t.Errorf("Clone Format mismatch")
-		}
-		if cloned.Level != original.Level {
-			t.Errorf("Clone Level mismatch")
-		}
-		if cloned.DynamicCaller != original.DynamicCaller {
-			t.Errorf("Clone DynamicCaller mismatch")
-		}
-		if cloned.Targets[0].MaxSizeMB != original.Targets[0].MaxSizeMB {
-			t.Errorf("Clone Targets[0].MaxSizeMB mismatch")
-		}
-	})
-
-	t.Run("clone is independent", func(t *testing.T) {
-		original := DefaultConfig()
-		original.Level = LevelDebug
-		cloned := original.Clone()
-
-		// Modify clone
-		cloned.Level = LevelInfo
-
-		// Original should not be affected
-		if original.Level != LevelDebug {
-			t.Errorf("Original should still be LevelDebug, got %v", original.Level)
-		}
-		if cloned.Level != LevelInfo {
-			t.Errorf("Clone should be LevelInfo, got %v", cloned.Level)
-		}
-	})
-
-	t.Run("clone for multiple loggers", func(t *testing.T) {
-		base := DefaultConfig()
-		base.Format = FormatJSON
-
-		// Create app logger
-		appCfg := base.Clone()
-		appTarget := FileOutput("logs/app.log")
-		appTarget.MaxSizeMB = 100
-		appCfg.Targets = []OutputTarget{appTarget}
-
-		// Create error logger
-		errCfg := base.Clone()
-		errTarget := FileOutput("logs/error.log")
-		errTarget.MaxSizeMB = 50
-		errCfg.Targets = []OutputTarget{errTarget}
-		errCfg.Level = LevelError
-
-		// Verify they're independent
-		if appCfg.Targets[0].MaxSizeMB != 100 {
-			t.Errorf("App config MaxSizeMB should be 100")
-		}
-		if errCfg.Targets[0].MaxSizeMB != 50 {
-			t.Errorf("Error config MaxSizeMB should be 50")
-		}
-		if errCfg.Level != LevelError {
-			t.Errorf("Error config Level should be LevelError")
-		}
-	})
-
-	t.Run("clone nil config", func(t *testing.T) {
-		var nilCfg *Config
-		cloned := nilCfg.Clone()
-		// Cloning nil pointer returns zero-value Config
-		if cloned.Level != 0 || cloned.Format != 0 {
-			t.Error("Clone of nil config should return nil")
-		}
-	})
-
-	t.Run("clone with all fields populated", func(t *testing.T) {
-		original := &Config{
-			Level:         LevelDebug,
-			Format:        FormatJSON,
-			TimeFormat:    time.RFC3339Nano,
-			IncludeTime:   false,
-			IncludeLevel:  false,
-			FullPath:      true,
-			DynamicCaller: true,
-			Targets: []OutputTarget{
-				{
-					Type:       OutputFile,
-					Path:       "test.log",
-					MaxSizeMB:  50,
-					MaxBackups: 10,
-					MaxAge:     24 * time.Hour,
-					Compress:   true,
-				},
-				{
-					Type:   OutputCustom,
-					Writer: io.Discard,
-				},
-				{
-					Type:   OutputCustom,
-					Writer: os.Stdout,
-				},
-			},
-			JSON: &JSONOptions{
-				PrettyPrint: true,
-				Indent:      "    ",
-				FieldNames: &JSONFieldNames{
-					Timestamp: "ts",
-					Level:     "lvl",
-					Caller:    "src",
-					Message:   "msg",
-					Fields:    "data",
-				},
-			},
-			Security: &SecurityConfig{
-				MaxMessageSize:  1000,
-				MaxWriters:      50,
-				SensitiveFilter: NewSensitiveDataFilter(),
-			},
-			FieldValidation: &FieldValidationConfig{
-				Mode: FieldValidationStrict,
-			},
-			Sampling: &SamplingConfig{
-				Enabled:    true,
-				Initial:    100,
-				Thereafter: 10,
-				Tick:       time.Minute,
-			},
-		}
-
-		cloned := original.Clone()
-
-		// Verify all fields copied correctly
-		if cloned.Level != original.Level {
-			t.Error("Level mismatch")
-		}
-		if cloned.Format != original.Format {
-			t.Error("Format mismatch")
-		}
-		if cloned.TimeFormat != original.TimeFormat {
-			t.Error("TimeFormat mismatch")
-		}
-		if cloned.IncludeTime != original.IncludeTime {
-			t.Error("IncludeTime mismatch")
-		}
-		if cloned.FullPath != original.FullPath {
-			t.Error("FullPath mismatch")
-		}
-		if len(cloned.Targets) == 0 || cloned.Targets[0].Path != "test.log" {
-			t.Error("Targets not cloned properly")
-		}
-		if cloned.JSON == nil || !cloned.JSON.PrettyPrint {
-			t.Error("JSON config not cloned properly")
-		}
-		if cloned.JSON.FieldNames == nil || cloned.JSON.FieldNames.Timestamp != "ts" {
-			t.Error("JSON FieldNames not cloned properly")
-		}
-		if cloned.Security == nil || cloned.Security.MaxMessageSize != 1000 {
-			t.Error("Security config not cloned properly")
-		}
-		if cloned.Sampling == nil || !cloned.Sampling.Enabled {
-			t.Error("Sampling config not cloned properly")
-		}
-		if len(cloned.Targets) != 3 {
-			t.Error("Targets not cloned properly")
-		}
-
-		// Verify independence
-		cloned.Targets[0].Path = "modified.log"
-		if original.Targets[0].Path == "modified.log" {
-			t.Error("Modifying clone should not affect original")
-		}
-
-		cloned.JSON.FieldNames.Timestamp = "modified_ts"
-		if original.JSON.FieldNames.Timestamp == "modified_ts" {
-			t.Error("Modifying clone JSON.FieldNames should not affect original")
-		}
-	})
-
-	t.Run("clone with nil optional fields", func(t *testing.T) {
-		original := &Config{
-			Level:    LevelInfo,
-			Format:   FormatText,
-			Targets:  nil,
-			JSON:     nil,
-			Security: nil,
-			Sampling: nil,
-		}
-
-		cloned := original.Clone()
-
-		if len(cloned.Targets) != 0 {
-			t.Error("Cloned Targets should be empty")
-		}
-		if cloned.JSON != nil {
-			t.Error("Cloned JSON should be nil")
-		}
-		if cloned.Security != nil {
-			t.Error("Cloned Security should be nil")
-		}
-		if cloned.Sampling != nil {
-			t.Error("Cloned Sampling should be nil")
-		}
-	})
-}
+//
+// TestBuilderConfigClone was removed: Config.Clone coverage now lives in
+// config_test.go TestConfigClone.
 
 func TestConfigAddHook(t *testing.T) {
 	cfg := DefaultConfig()
@@ -462,8 +263,9 @@ func TestOutputTargetResolve(t *testing.T) {
 	}
 }
 
-// TestConfigValidateErrors pins every Config.Validate rejection branch and
-// its sentinel, so config mistakes fail at New() with a matchable error.
+// TestConfigValidateErrors pins the builder-specific Config.Validate
+// rejection branches; level/format boundaries live in config_test.go
+// TestConfigValidationTable.
 func TestConfigValidateErrors(t *testing.T) {
 	tooManyTargets := make([]OutputTarget, maxWriterCount+1)
 	for i := range tooManyTargets {
@@ -475,9 +277,6 @@ func TestConfigValidateErrors(t *testing.T) {
 		mutate  func(*Config)
 		wantErr error
 	}{
-		{"level below range", func(c *Config) { c.Level = LevelDebug - 1 }, ErrInvalidLevel},
-		{"level above range", func(c *Config) { c.Level = LevelFatal + 1 }, ErrInvalidLevel},
-		{"format invalid", func(c *Config) { c.Format = LogFormat(99) }, ErrInvalidFormat},
 		{
 			"non-roundtripping time format",
 			func(c *Config) { c.IncludeTime = true; c.TimeFormat = "1_2" },

@@ -2,6 +2,8 @@ package internal
 
 import (
 	"compress/gzip"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -159,14 +161,21 @@ func NeedsRotation(currentSize, writeSize, maxSize int64) bool {
 
 // RotateBackups deletes the oldest backups beyond maxBackups for basePath.
 // It is a no-op when maxBackups <= 0 or the backup directory cannot be read.
-func RotateBackups(basePath string, maxBackups int, compress bool) {
+func RotateBackups(basePath string, maxBackups int) {
+	RotateBackupsWithSkip(basePath, maxBackups, nil)
+}
+
+// RotateBackupsWithSkip is RotateBackups with a deletion guard: skip, when
+// non-nil, is called with each candidate's full path and vetoes the delete,
+// so a backup whose compression is still in flight survives an index shift.
+func RotateBackupsWithSkip(basePath string, maxBackups int, skip func(path string) bool) {
 	nextIndex, err := FindNextBackupIndex(basePath)
 	if err != nil {
 		return // cannot rank backups safely; cleanup retried on next rotation
 	}
 
 	if maxBackups > 0 && nextIndex > maxBackups {
-		cleanupExcessBackups(basePath, maxBackups, compress)
+		cleanupExcessBackups(basePath, maxBackups, skip)
 	}
 }
 
@@ -266,8 +275,20 @@ func FindNextBackupIndex(basePath string) (int, error) {
 	return maxIndex + 1, nil
 }
 
-func cleanupExcessBackups(basePath string, maxBackups int, compress bool) {
-	bp := buildBackupPattern(basePath, compress)
+// cleanupExcessBackups removes the oldest backups beyond maxBackups.
+//
+// The scan always parses with the UNCOMPRESSED pattern, never the compressed one:
+// parseBackupIndex tolerates a trailing suffix, so both "app_log_5.log" and
+// "app_log_5.log.gz" count toward index 5. A compressed-pattern scan would make
+// an uncompressed backup invisible — one whose compression failed or is still
+// in flight — letting it escape the retention cap forever (disk-exhaustion gap).
+// Both forms of one index count as ONE backup (deduped below): counting both
+// would inflate excessCount by one during the compression hand-off and push a
+// real older backup out of the retention window one rotation early. When a
+// deduped pair falls into the excess set, the UNCOMPRESSED form is the
+// deletable representative, so the compressed copy survives.
+func cleanupExcessBackups(basePath string, maxBackups int, skip func(path string) bool) {
+	bp := buildBackupPattern(basePath, false)
 
 	entries, err := os.ReadDir(bp.dir)
 	if err != nil {
@@ -275,15 +296,26 @@ func cleanupExcessBackups(basePath string, maxBackups int, compress bool) {
 	}
 
 	backups := make([]backupFileInfo, 0, 16)
+	positions := make(map[int]int, 16) // backup index -> position in backups
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 
 		name := entry.Name()
-		if index, ok := parseBackupIndex(name, bp); ok {
-			backups = append(backups, backupFileInfo{name: name, index: index})
+		index, ok := parseBackupIndex(name, bp)
+		if !ok {
+			continue
 		}
+		if pos, dup := positions[index]; dup {
+			// Compression hand-off: both forms of one index exist side by side.
+			if !strings.HasSuffix(name, ".gz") && strings.HasSuffix(backups[pos].name, ".gz") {
+				backups[pos].name = name // prefer deleting the uncompressed form
+			}
+			continue
+		}
+		positions[index] = len(backups)
+		backups = append(backups, backupFileInfo{name: name, index: index})
 	}
 
 	excessCount := len(backups) - maxBackups
@@ -297,6 +329,11 @@ func cleanupExcessBackups(basePath string, maxBackups int, compress bool) {
 
 	for i := 0; i < excessCount; i++ {
 		filePath := filepath.Join(bp.dir, backups[i].name)
+		// A vetoed path consumes its excess slot this round; the next
+		// rotation's cleanup re-runs once its compression has finished.
+		if skip != nil && skip(filePath) {
+			continue
+		}
 		// Best-effort cleanup with retry: on Windows, a briefly-locked backup (scanner, indexer)
 		// fails a bare os.Remove and would silently never be cleaned up —
 		// the same condition removeWithRetry exists for in CompressFile.
@@ -313,23 +350,81 @@ func GetBackupPath(basePath string, index int, compress bool) string {
 	return filepath.Join(bp.dir, bp.prefix+"_"+strconv.Itoa(index)+bp.ext+bp.suffix)
 }
 
+// compressTempRandLen is the randomness (hex-encoded) appended to the
+// compression temp file name: unpredictability defeats an attacker who
+// pre-places a symlink at the historically predictable ".gz.tmp" path.
+const compressTempRandLen = 8
+
+// openBackupSource opens a backup file for reading with the same two-phase
+// symlink defense as OpenFile: the path is lstat'ed first (symlinks rejected),
+// and after the open the handle is verified against a fresh lstat with
+// os.SameFile, so a backup swapped for a symlink mid-open is never read.
+func openBackupSource(path string) (*os.File, error) {
+	pathInfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("lstat source: %w", err)
+	}
+	if pathInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("source is a symlink: %s", path)
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open source: %w", err)
+	}
+	fileInfo, err := src.Stat()
+	if err != nil {
+		_ = src.Close() // best-effort close on error path
+		return nil, fmt.Errorf("stat source: %w", err)
+	}
+	if recheck, rerr := os.Lstat(path); rerr == nil {
+		if recheck.Mode()&os.ModeSymlink != 0 || !os.SameFile(recheck, fileInfo) {
+			_ = src.Close() // best-effort close on error path
+			return nil, fmt.Errorf("source changed during open: %s", path)
+		}
+	}
+	return src, nil
+}
+
+// compressTempPath returns an unpredictable, currently-absent temp path next
+// to filePath, with bounded retries on the (unlikely) name collision; the
+// O_EXCL create in CompressFile remains the authoritative guarantee.
+func compressTempPath(filePath string) (string, error) {
+	for range RetryAttempts {
+		rnd := make([]byte, compressTempRandLen)
+		if _, err := rand.Read(rnd); err != nil {
+			return "", fmt.Errorf("temp name randomness: %w", err)
+		}
+		candidate := filePath + ".gz.tmp." + hex.EncodeToString(rnd)
+		if _, err := os.Lstat(candidate); errors.Is(err, fs.ErrNotExist) {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("no free temp name after %d attempts", RetryAttempts)
+}
+
 // CompressFile gzip-compresses filePath into filePath+".gz" and removes the original on success.
 // It returns an error if any stage — write, gzip verification, or rename — fails.
+// The source is opened through the hardened symlink-defended sequence and the
+// temp file is created O_EXCL under an unpredictable name (removed on every
+// failure path), so a pre-placed symlink is never written through.
 func CompressFile(filePath string) error {
-	src, err := os.Open(filePath)
+	src, err := openBackupSource(filePath)
 	if err != nil {
-		return fmt.Errorf("open source: %w", err)
+		return err
 	}
 	defer func() { _ = src.Close() }() // best-effort cleanup on defer
 
-	tmpPath := filePath + ".gz.tmp"
+	tmpPath, err := compressTempPath(filePath)
+	if err != nil {
+		return err
+	}
 
 	// removeTmpOnExit stays true until the final rename is attempted:
-	// every earlier error path removes the partial .gz.tmp (nothing else matches that name).
-	// Once the pre-rename removal of finalPath has happened,
-	// the temp is the ONLY surviving copy of the backup's data,
-	// so it must be kept even if the rename fails —
-	// the next compression attempt truncates and reuses the same temp path.
+	// every earlier error path removes the partial temp file (the random
+	// suffix is never reused). Once the pre-rename removal of finalPath has
+	// happened, the temp is the only surviving COMPRESSED copy — the
+	// uncompressed original still exists until it is removed after a
+	// successful rename — so the temp must be kept even if the rename fails.
 	removeTmpOnExit := true
 	defer func() {
 		if removeTmpOnExit {
@@ -337,7 +432,7 @@ func CompressFile(filePath string) error {
 		}
 	}()
 
-	dst, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, FilePermissions)
+	dst, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, FilePermissions)
 	if err != nil {
 		return fmt.Errorf("create temp: %w", err)
 	}
@@ -377,16 +472,26 @@ func CompressFile(filePath string) error {
 	return nil
 }
 
-func removeWithRetry(path string, attempts int, delay time.Duration) bool {
+// removeWithRetryErr attempts os.Remove up to attempts times, delay apart,
+// returning the LAST error (nil on success) — callers that only need a boolean
+// use removeWithRetry.
+func removeWithRetryErr(path string, attempts int, delay time.Duration) error {
+	var err error
 	for i := 0; i < attempts; i++ {
-		if err := os.Remove(path); err == nil {
-			return true
+		if err = os.Remove(path); err == nil {
+			return nil
 		}
 		if i < attempts-1 {
 			time.Sleep(delay)
 		}
 	}
-	return false
+	return err
+}
+
+// removeWithRetry attempts os.Remove up to attempts times, delay apart,
+// reporting success as a boolean (the error is not actionable at these sites).
+func removeWithRetry(path string, attempts int, delay time.Duration) bool {
+	return removeWithRetryErr(path, attempts, delay) == nil
 }
 
 // verifyGzipFile streams the ENTIRE compressed file through a gzip reader,
@@ -431,7 +536,6 @@ func CleanupOldFiles(basePath string, maxAge time.Duration) error {
 	bp := buildBackupPattern(basePath, false)
 	dir := bp.dir
 	baseName := bp.baseName
-	prefix := bp.prefix
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -445,7 +549,13 @@ func CleanupOldFiles(basePath string, maxAge time.Duration) error {
 		}
 
 		fileName := entry.Name()
-		if !strings.HasPrefix(fileName, prefix+"_") || fileName == baseName {
+		// Strict identity check (parseBackupIndex — the same caliber cleanupExcessBackups
+		// uses): a loose prefix match would delete unrelated user files that merely
+		// start with "<prefix>_". Retention may only touch files this package produced.
+		if fileName == baseName {
+			continue
+		}
+		if _, ok := parseBackupIndex(fileName, bp); !ok {
 			continue
 		}
 
@@ -459,7 +569,10 @@ func CleanupOldFiles(basePath string, maxAge time.Duration) error {
 
 		if info.ModTime().Before(cutoff) {
 			filePath := filepath.Join(dir, fileName)
-			if removeErr := os.Remove(filePath); removeErr != nil && firstErr == nil {
+			// Same retry discipline as cleanupExcessBackups: on Windows a
+			// briefly-locked file (scanner, indexer) fails a bare os.Remove and
+			// would otherwise survive every hourly sweep.
+			if removeErr := removeWithRetryErr(filePath, RetryAttempts, RetryDelay); removeErr != nil && firstErr == nil {
 				firstErr = fmt.Errorf("remove %s: %w", filePath, removeErr)
 			}
 		}

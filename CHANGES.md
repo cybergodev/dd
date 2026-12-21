@@ -4,6 +4,55 @@ All notable changes to the cybergodev/dd library will be documented in this file
 
 ---
 
+## v1.5.1 - Code Quality Optimization, Fsync Durability & Nil-Safety (2026-12-22)
+
+### Added
+- `OutputTarget.Sync` / `FileWriterConfig.Sync` — opt-in fsync durability after each write, around rotation and before close (default off)
+- `IntegritySigner.Zero()` — zeroes the secret key and marks the signer uninitialized, for disposal and key rotation
+- `BufferedWriter.DroppedLines()` — reports lines dropped after the retention cap was exhausted by persistent flush failures
+- `AuditStats.WriteFailures` — audit output write, encode and panicking-event failures are now counted
+
+### Changed
+- Godoc clarified: `GetLevel` returns the static configured level, `Log` drops out-of-range levels, `WithFields` documents the merge cap, `LoggerRecorder` its unbounded retention
+- SECURITY.md gains "Value-Shape Coverage" and "Durability and Blocking Boundaries" sections; field key/value escaping documented
+- Test suite consolidated: task-ID test files dissolved, duplicates merged into table-driven families, allocation budgets now failing regression gates
+- `golangci-lint` gate brought to 0 issues
+
+### Fixed
+- Field keys are JSON-escaped on every output path — a quote or newline in a caller key could forge JSON members or extra log lines
+- Text mode force-quotes Unicode controls (U+2028/U+2029, bidi marks, zero-width, BOM) and sanitizes `Stringer`/`error`-rendered field values
+- Hidden-control normalization runs before pattern scanning — `password\x00=hunter2`-style separator smuggling no longer evades redaction
+- Redaction now sweeps `dd.Any`-boxed strings, `error`/`Stringer` renderings, pointer dereferences, named types, `[]byte` and map keys — common shapes previously leaked unredacted
+- Filtering is fail-closed on context cancellation — a timed-out filter no longer publishes partially redacted output
+- Message-level redactions now emit `SENSITIVE_DATA_REDACTED` audit events, matching field-level redactions
+- `HookOnFilter` hook re-logging is bounded — previously recursed uncounted into an unrecoverable stack overflow
+- Nil-receiver and zero-value guards across `MultiWriter`, `FileWriter`, `BufferedWriter`, `AuditLogger` and `LoggerError` — typed-nil through `AddWriter` no longer panics per entry
+- Rate-limit and JSON field-name configs are cloned at construction — post-`New` caller mutation no longer races the hot path
+- Burst and byte token restores clamp at their caps — the spend/reset/restore interleaving no longer over-admits
+- Oversized-input truncation cuts at rune boundaries — multi-byte UTF-8 no longer corrupted
+- Field-validation stderr notices are rate-limited to one per second
+- `BufferedWriter` retains acknowledged lines across a failed flush (bounded, counted drops); autoflush retries on the next tick
+- `FileWriter` recovers from the permanently-dead state after a double rotation failure
+- In-flight compression targets are registered and skipped by backup cleanup — the only uncompressed copy can no longer be deleted mid-compress
+- Compression temp files are created `O_EXCL` under unpredictable names after an lstat/SameFile source check (symlink defense)
+- `maxBackups` retention now covers uncompressed orphan backups; compression hand-off no longer double-counts an index
+- `CleanupOldFiles` parses strict backup identity — unrelated user files sharing the prefix are no longer deleted
+- Rotation callbacks wire only after a successful `AddWriter` and unwire on `RemoveWriter` — no leaked logger references or cross-logger clearing
+- `MultiWriter.Write` no longer reports false success in the closed/`Swap(nil)` race; `AddWriter` after `Close` returns the documented `os.ErrClosed` error
+- `IntegritySigner.Verify` rejects trailing content after the signature and derives payload terms from the signature itself
+- Audit TEXT output includes severity and sorted metadata with `RFC3339Nano` timestamps, matching the JSON branch
+- One unmarshalable field value no longer destroys the whole JSON entry — per-field degradation with cycle-guarded rebuilds
+- Duplicate resolved JSON field names are rejected in `Validate`/`New` instead of emitting duplicate keys
+- `json:"-,"`-style drop markers are excluded from struct walks; encode-error rebuilds are path-scoped so healthy branches keep their values
+- `time.Time` renders `RFC3339Nano` uniformly across text and JSON paths — text previously dropped sub-second precision
+- Oversized pool buffers (visited maps, signing, audit, JSON encoders) are no longer retained — memory stays bounded after large entries
+
+### Performance
+- Caller cache and sensitive-key cache swapped from `sync.Map` to direct-mapped atomic slot tables — ~10% of CPU probe time gone from the profile
+- Oversized keys (> 256 B) are computed but never cached, preserving the cache's hard memory bound
+
+---
+
 ## v1.5.0 - Typed Field Union, Zero-Allocation Hot Path & Security Hardening (2026-12-08)
 
 ### Breaking Changes

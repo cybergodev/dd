@@ -1,7 +1,9 @@
 package dd
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,17 +39,6 @@ func TestAuditSeverity_String(t *testing.T) {
 	}, AuditSeverity.String)
 }
 
-func TestAuditSeverity_MarshalJSON(t *testing.T) {
-	severity := AuditSeverityError
-	data, err := json.Marshal(severity)
-	if err != nil {
-		t.Fatalf("MarshalJSON() error = %v", err)
-	}
-	if string(data) != `"ERROR"` {
-		t.Errorf("MarshalJSON() = %s, want %q", string(data), `"ERROR"`)
-	}
-}
-
 func TestDefaultAuditConfig(t *testing.T) {
 	config := DefaultAuditConfig()
 
@@ -64,40 +55,69 @@ func TestDefaultAuditConfig(t *testing.T) {
 	if !config.JSONFormat {
 		t.Error("Default config should have JSONFormat=true")
 	}
+	// Output defaults to stderr, not nil: audit events must reach a destination
+	// without extra configuration.
+	if config.Output != os.Stderr {
+		t.Errorf("Default Output = %v, want os.Stderr", config.Output)
+	}
+	if config.MinimumSeverity != AuditSeverityInfo {
+		t.Errorf("Default MinimumSeverity = %v, want %v (INFO)", config.MinimumSeverity, AuditSeverityInfo)
+	}
+	if config.IntegritySigner != nil {
+		t.Error("Default IntegritySigner should be nil (signing is opt-in)")
+	}
 }
 
+// TestAuditLogger_Log pins accepted-event accounting through the async
+// pipeline, including the empty-message boundary — no production branch
+// treats empty messages specially, so one must still count exactly once.
 func TestAuditLogger_Log(t *testing.T) {
-	// Test with nil output to just capture events in stats
-
-	config := AuditConfig{
-		Enabled:          true,
-		Output:           nil, // No output, just capture events
-		BufferSize:       100,
-		IncludeTimestamp: true,
-		JSONFormat:       true,
-		MinimumSeverity:  AuditSeverityInfo,
+	tests := []struct {
+		name  string
+		event AuditEvent
+	}{
+		{"populated event", AuditEvent{
+			Type:     AuditEventSensitiveDataRedacted,
+			Message:  "Test redaction",
+			Pattern:  `\b\d{16}\b`,
+			Severity: AuditSeverityInfo,
+		}},
+		{"empty message", AuditEvent{
+			Type: AuditEventInputSanitized,
+		}},
 	}
 
-	al, err := NewAuditLogger(config)
-	if err != nil {
-		t.Fatalf("NewAuditLogger() error = %v", err)
-	}
-	defer func() { _ = al.Close() }() // best-effort cleanup
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Nil output: events are accepted and counted but produce no output.
+			config := AuditConfig{
+				Enabled:          true,
+				Output:           nil,
+				BufferSize:       100,
+				IncludeTimestamp: true,
+				JSONFormat:       true,
+				MinimumSeverity:  AuditSeverityInfo,
+			}
 
-	// Log some events
-	al.Log(AuditEvent{
-		Type:     AuditEventSensitiveDataRedacted,
-		Message:  "Test redaction",
-		Pattern:  `\b\d{16}\b`,
-		Severity: AuditSeverityInfo,
-	})
+			al, err := NewAuditLogger(config)
+			if err != nil {
+				t.Fatalf("NewAuditLogger() error = %v", err)
+			}
+			defer func() { _ = al.Close() }() // best-effort cleanup
 
-	// Wait for async processing
-	time.Sleep(50 * time.Millisecond)
+			al.Log(tt.event)
 
-	stats := al.Stats()
-	if stats.TotalEvents != 1 {
-		t.Errorf("TotalEvents = %d, want 1", stats.TotalEvents)
+			// Wait for async processing
+			time.Sleep(50 * time.Millisecond)
+
+			stats := al.Stats()
+			if stats.TotalEvents != 1 {
+				t.Errorf("TotalEvents = %d, want 1", stats.TotalEvents)
+			}
+			if got := stats.ByType[tt.event.Type]; got != 1 {
+				t.Errorf("ByType[%v] = %d, want 1", tt.event.Type, got)
+			}
+		})
 	}
 }
 
@@ -144,11 +164,22 @@ func TestAuditLogger_SeverityFilter(t *testing.T) {
 	}
 }
 
+// TestAuditLogger_HelperMethods pins each Log* helper's Type/Severity routing
+// by decoding the JSON lines it produces — Stats().ByType alone cannot see
+// severity, so the events are written to a file and unmarshaled back.
 func TestAuditLogger_HelperMethods(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "audit_helpers.log")
+	f, err := os.Create(tmpFile)
+	if err != nil {
+		t.Fatalf("Failed to create temp file: %v", err)
+	}
+	defer func() { _ = f.Close() }() // best-effort cleanup
+
 	config := AuditConfig{
 		Enabled:         true,
-		Output:          nil,
+		Output:          f,
 		BufferSize:      100,
+		JSONFormat:      true,
 		MinimumSeverity: AuditSeverityInfo,
 	}
 
@@ -159,18 +190,57 @@ func TestAuditLogger_HelperMethods(t *testing.T) {
 	defer func() { _ = al.Close() }() // best-effort cleanup
 
 	// Test all helper methods
-	al.LogSensitiveDataRedaction("pattern", "field", "message")
-	al.LogRateLimitExceeded("rate limit", map[string]any{"count": 100})
-	al.LogSecurityViolation("type", "message", map[string]any{"key": "value"})
-	al.LogReDoSAttempt("pattern", "message")
-	al.LogIntegrityViolation("message", map[string]any{"hash": "abc123"})
-	al.LogPathTraversalAttempt("/etc/passwd", "path traversal detected")
+	al.LogSensitiveDataRedaction("pattern", "field", "redaction message")
+	al.LogRateLimitExceeded("rate limit message", map[string]any{"count": 100})
+	al.LogSecurityViolation("injection", "violation message", map[string]any{"key": "value"})
+	al.LogReDoSAttempt("evil-pattern", "redos message")
+	al.LogIntegrityViolation("integrity message", map[string]any{"hash": "abc123"})
+	al.LogPathTraversalAttempt("/etc/passwd", "traversal message")
 
-	time.Sleep(50 * time.Millisecond)
+	// Close drains the async pipeline, guaranteeing every accepted event is written.
+	if err := al.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
 
-	stats := al.Stats()
-	if stats.TotalEvents != 6 {
-		t.Errorf("TotalEvents = %d, want 6", stats.TotalEvents)
+	content, err := os.ReadFile(tmpFile)
+	if err != nil {
+		t.Fatalf("Failed to read temp file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("Got %d output lines, want 6 (output: %s)", len(lines), content)
+	}
+
+	// FIFO through a single-channel/single-worker pipeline keeps call order.
+	tests := []struct {
+		name         string
+		wantType     AuditEventType
+		wantSeverity AuditSeverity
+		wantMessage  string
+	}{
+		{"LogSensitiveDataRedaction", AuditEventSensitiveDataRedacted, AuditSeverityInfo, "redaction message"},
+		{"LogRateLimitExceeded", AuditEventRateLimitExceeded, AuditSeverityWarning, "rate limit message"},
+		// LogSecurityViolation formats the message as "<violationType>: <message>".
+		{"LogSecurityViolation", AuditEventSecurityViolation, AuditSeverityError, "injection: violation message"},
+		{"LogReDoSAttempt", AuditEventReDoSAttempt, AuditSeverityCritical, "redos message"},
+		{"LogIntegrityViolation", AuditEventIntegrityViolation, AuditSeverityCritical, "integrity message"},
+		{"LogPathTraversalAttempt", AuditEventPathTraversalAttempt, AuditSeverityCritical, "traversal message"},
+	}
+
+	for i, tt := range tests {
+		var got AuditEvent
+		if err := json.Unmarshal([]byte(lines[i]), &got); err != nil {
+			t.Fatalf("Line %d (%s) is not a decodable audit event: %v (line: %s)", i, tt.name, err, lines[i])
+		}
+		if got.Type != tt.wantType {
+			t.Errorf("%s: Type = %v, want %v", tt.name, got.Type, tt.wantType)
+		}
+		if got.Severity != tt.wantSeverity {
+			t.Errorf("%s: Severity = %v, want %v", tt.name, got.Severity, tt.wantSeverity)
+		}
+		if got.Message != tt.wantMessage {
+			t.Errorf("%s: Message = %q, want %q", tt.name, got.Message, tt.wantMessage)
+		}
 	}
 }
 
@@ -234,19 +304,7 @@ func TestAuditLogger_Disabled(t *testing.T) {
 	}
 }
 
-func TestAuditLogger_NilSafety(t *testing.T) {
-	var al *AuditLogger
-
-	// Should not panic
-	al.Log(AuditEvent{Type: AuditEventSensitiveDataRedacted})
-	al.LogSensitiveDataRedaction("pattern", "field", "message")
-	_ = al.Close() // best-effort cleanup
-
-	stats := al.Stats()
-	if stats.TotalEvents != 0 {
-		t.Error("Nil logger should return zero stats")
-	}
-}
+// unique nil-receiver calls consolidated into TestSEC003NilReceiverComponentSafety (panic_safety_test.go)
 
 func TestAuditLogger_Close(t *testing.T) {
 	config := AuditConfig{
@@ -314,6 +372,46 @@ func TestAuditLogger_StatsByType(t *testing.T) {
 	}
 }
 
+// TestAuditLoggerStatsCountsWriteFailures pins the AD-002 M3 fix: a write
+// failure against the Output must surface in Stats().WriteFailures while the
+// event is still counted in TotalEvents, instead of failing silently.
+func TestAuditLoggerStatsCountsWriteFailures(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "audit")
+	if err != nil {
+		t.Fatalf("temp file: %v", err)
+	}
+	cfg := DefaultAuditConfig()
+	cfg.Enabled = true
+	cfg.BufferSize = 16
+	cfg.Output = f
+	al, err := NewAuditLogger(cfg)
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+	_ = f.Close() // force every output write to fail from here on
+
+	al.Log(AuditEvent{
+		Type:      AuditEventSensitiveDataRedacted,
+		Timestamp: time.Now(),
+		Message:   "event whose write must fail",
+		Severity:  AuditSeverityInfo,
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if al.Stats().WriteFailures >= 1 {
+			if al.Stats().TotalEvents < 1 {
+				t.Fatalf("WriteFailures counted but TotalEvents missing")
+			}
+			_ = al.Close()
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = al.Close()
+	t.Fatalf("Stats().WriteFailures stayed 0 despite a closed Output")
+}
+
 func TestAuditConfig_Clone(t *testing.T) {
 	original := AuditConfig{
 		Enabled:          true,
@@ -336,6 +434,28 @@ func TestAuditConfig_Clone(t *testing.T) {
 	}
 }
 
+// TestAuditConfigCloneIntegritySignerSharedReference pins the AuditConfig.Clone
+// contract for IntegritySigner: the signer is copied as a SHARED reference, not
+// cloned, because it maintains internal sequence state.
+func TestAuditConfigCloneIntegritySignerSharedReference(t *testing.T) {
+	signer := newAuditTestSigner(t, false, true)
+
+	cfg := DefaultAuditConfig()
+	cfg.IntegritySigner = signer
+
+	cloned := cfg.Clone()
+	if cloned.IntegritySigner != cfg.IntegritySigner {
+		t.Error("Clone must share the IntegritySigner reference, not copy it")
+	}
+
+	// Behavioral proof of the shared reference: signing through the clone
+	// advances the sequence visible through the original.
+	cloned.IntegritySigner.Sign("via clone")
+	if got := cfg.IntegritySigner.GetSequence(); got != 1 {
+		t.Errorf("Original signer sequence = %d, want 1 (clone must share the signer's state)", got)
+	}
+}
+
 func TestAuditConfig_CloneNil(t *testing.T) {
 	var config *AuditConfig
 	cloned := config.Clone()
@@ -343,24 +463,6 @@ func TestAuditConfig_CloneNil(t *testing.T) {
 	if cloned.Enabled || cloned.BufferSize != 0 {
 		t.Error("Cloning nil should return zero-value AuditConfig")
 	}
-}
-
-func TestNewAuditLogger_NilConfig(t *testing.T) {
-	// Calling with default config
-	al, err := NewAuditLogger(DefaultAuditConfig())
-	if err != nil {
-		t.Fatalf("NewAuditLogger() error = %v", err)
-	}
-
-	if al == nil {
-		t.Fatal("NewAuditLogger should not return nil")
-	}
-
-	if al.config.BufferSize != 1000 {
-		t.Error("Default config should have BufferSize=1000")
-	}
-
-	_ = al.Close() // best-effort cleanup
 }
 
 // TestAuditLogger_ConcurrentTypeCount tests that incrementTypeCount correctly
@@ -503,155 +605,113 @@ func TestAuditLogger_ConcurrentMultipleTypes(t *testing.T) {
 	}
 }
 
-// TestAuditLogger_WriteEventWithOutput tests the writeEvent function through the public API
-// by logging events with actual output, covering JSON and text formats.
+// TestAuditLogger_WriteEventWithOutput drives writeEvent through the public API
+// as a format/feature table: each row pins the substrings its output must contain.
 func TestAuditLogger_WriteEventWithOutput(t *testing.T) {
-	t.Run("JSON format with output", func(t *testing.T) {
-		tmpFile := filepath.Join(t.TempDir(), "audit_json.log")
-		f, err := os.Create(tmpFile)
-		if err != nil {
-			t.Fatalf("Failed to create temp file: %v", err)
-		}
-		defer func() { _ = f.Close() }() // best-effort cleanup
+	tests := []struct {
+		name             string
+		jsonFormat       bool
+		includeTimestamp bool
+		event            AuditEvent
+		wantSubstrings   []string
+	}{
+		{
+			name:             "JSON format with output",
+			jsonFormat:       true,
+			includeTimestamp: true,
+			event: AuditEvent{
+				Type:     AuditEventSecurityViolation,
+				Message:  "test security event",
+				Pattern:  `\b\d{16}\b`,
+				Field:    "password",
+				Severity: AuditSeverityError,
+			},
+			// JSON output uses numeric type values
+			wantSubstrings: []string{`"type":3`, `"message":"test security event"`, `"pattern"`, `"field":"password"`},
+		},
+		{
+			name:             "Text format with output",
+			jsonFormat:       false,
+			includeTimestamp: true,
+			event: AuditEvent{
+				Type:     AuditEventRateLimitExceeded,
+				Message:  "rate limit test",
+				Pattern:  "test-pattern",
+				Field:    "api_key",
+				Severity: AuditSeverityWarning,
+			},
+			wantSubstrings: []string{"RATE_LIMIT_EXCEEDED", "rate limit test", "pattern=test-pattern", "field=api_key"},
+		},
+		{
+			name:             "Text format without timestamp",
+			jsonFormat:       false,
+			includeTimestamp: false,
+			event: AuditEvent{
+				Type:     AuditEventPathTraversalAttempt,
+				Message:  "path traversal test",
+				Severity: AuditSeverityWarning,
+			},
+			// Format: [TYPE] message, no timestamp prefix
+			wantSubstrings: []string{"[PATH_TRAVERSAL_ATTEMPT] path traversal test"},
+		},
+		{
+			// AD-002 M4: TEXT lines must carry severity and metadata, not just
+			// the [TYPE] message prefix.
+			name:             "Text format severity and metadata",
+			jsonFormat:       false,
+			includeTimestamp: false,
+			event: AuditEvent{
+				Type:     AuditEventPathTraversalAttempt,
+				Message:  "traversal blocked",
+				Severity: AuditSeverityCritical,
+				Metadata: map[string]any{"path": "/etc/shadow"},
+			},
+			wantSubstrings: []string{"[PATH_TRAVERSAL_ATTEMPT] traversal blocked", "severity=CRITICAL", "path=/etc/shadow"},
+		},
+	}
 
-		config := AuditConfig{
-			Enabled:          true,
-			Output:           f,
-			BufferSize:       100,
-			IncludeTimestamp: true,
-			JSONFormat:       true,
-			MinimumSeverity:  AuditSeverityInfo,
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpFile := filepath.Join(t.TempDir(), "audit_output.log")
+			f, err := os.Create(tmpFile)
+			if err != nil {
+				t.Fatalf("Failed to create temp file: %v", err)
+			}
+			defer func() { _ = f.Close() }() // best-effort cleanup
 
-		al, err := NewAuditLogger(config)
-		if err != nil {
-			t.Fatalf("NewAuditLogger() error = %v", err)
-		}
-		defer func() { _ = al.Close() }() // best-effort cleanup
+			config := AuditConfig{
+				Enabled:          true,
+				Output:           f,
+				BufferSize:       100,
+				IncludeTimestamp: tt.includeTimestamp,
+				JSONFormat:       tt.jsonFormat,
+				MinimumSeverity:  AuditSeverityInfo,
+			}
 
-		al.Log(AuditEvent{
-			Type:     AuditEventSecurityViolation,
-			Message:  "test security event",
-			Pattern:  `\b\d{16}\b`,
-			Field:    "password",
-			Severity: AuditSeverityError,
+			al, err := NewAuditLogger(config)
+			if err != nil {
+				t.Fatalf("NewAuditLogger() error = %v", err)
+			}
+
+			al.Log(tt.event)
+
+			// Close drains the async pipeline, so the file is complete without a sleep.
+			if err := al.Close(); err != nil {
+				t.Fatalf("Close() error = %v", err)
+			}
+
+			content, err := os.ReadFile(tmpFile)
+			if err != nil {
+				t.Fatalf("Failed to read temp file: %v", err)
+			}
+			output := string(content)
+			for _, want := range tt.wantSubstrings {
+				if !strings.Contains(output, want) {
+					t.Errorf("Output missing %q, got: %s", want, output)
+				}
+			}
 		})
-
-		time.Sleep(100 * time.Millisecond)
-
-		// Read the file content
-		content, err := os.ReadFile(tmpFile)
-		if err != nil {
-			t.Fatalf("Failed to read temp file: %v", err)
-		}
-		output := string(content)
-
-		// JSON output uses numeric type values
-		if !strings.Contains(output, `"type":3`) {
-			t.Errorf("Expected JSON type in output, got: %s", output)
-		}
-		if !strings.Contains(output, `"message":"test security event"`) {
-			t.Errorf("Expected JSON message in output, got: %s", output)
-		}
-		if !strings.Contains(output, `"pattern"`) {
-			t.Errorf("Expected JSON pattern field in output, got: %s", output)
-		}
-		if !strings.Contains(output, `"field":"password"`) {
-			t.Errorf("Expected JSON field in output, got: %s", output)
-		}
-	})
-
-	t.Run("Text format with output", func(t *testing.T) {
-		tmpFile := filepath.Join(t.TempDir(), "audit_text.log")
-		f, err := os.Create(tmpFile)
-		if err != nil {
-			t.Fatalf("Failed to create temp file: %v", err)
-		}
-		defer func() { _ = f.Close() }() // best-effort cleanup
-
-		config := AuditConfig{
-			Enabled:          true,
-			Output:           f,
-			BufferSize:       100,
-			IncludeTimestamp: true,
-			JSONFormat:       false,
-			MinimumSeverity:  AuditSeverityInfo,
-		}
-
-		al, _ := NewAuditLogger(config)
-		defer func() { _ = al.Close() }() // best-effort cleanup
-
-		al.Log(AuditEvent{
-			Type:     AuditEventRateLimitExceeded,
-			Message:  "rate limit test",
-			Pattern:  "test-pattern",
-			Field:    "api_key",
-			Severity: AuditSeverityWarning,
-		})
-
-		time.Sleep(100 * time.Millisecond)
-
-		// Read the file content
-		content, err := os.ReadFile(tmpFile)
-		if err != nil {
-			t.Fatalf("Failed to read temp file: %v", err)
-		}
-		output := string(content)
-
-		if !strings.Contains(output, "RATE_LIMIT_EXCEEDED") {
-			t.Errorf("Expected type in output, got: %s", output)
-		}
-		if !strings.Contains(output, "rate limit test") {
-			t.Errorf("Expected message in output, got: %s", output)
-		}
-		if !strings.Contains(output, "pattern=test-pattern") {
-			t.Errorf("Expected pattern in output, got: %s", output)
-		}
-		if !strings.Contains(output, "field=api_key") {
-			t.Errorf("Expected field in output, got: %s", output)
-		}
-	})
-
-	t.Run("Text format without timestamp", func(t *testing.T) {
-		tmpFile := filepath.Join(t.TempDir(), "audit_notime.log")
-		f, err := os.Create(tmpFile)
-		if err != nil {
-			t.Fatalf("Failed to create temp file: %v", err)
-		}
-		defer func() { _ = f.Close() }() // best-effort cleanup
-
-		config := AuditConfig{
-			Enabled:          true,
-			Output:           f,
-			BufferSize:       100,
-			IncludeTimestamp: false,
-			JSONFormat:       false,
-			MinimumSeverity:  AuditSeverityInfo,
-		}
-
-		al, _ := NewAuditLogger(config)
-		defer func() { _ = al.Close() }() // best-effort cleanup
-
-		al.Log(AuditEvent{
-			Type:     AuditEventPathTraversalAttempt,
-			Message:  "path traversal test",
-			Severity: AuditSeverityWarning,
-		})
-
-		time.Sleep(100 * time.Millisecond)
-
-		// Read the file content
-		content, err := os.ReadFile(tmpFile)
-		if err != nil {
-			t.Fatalf("Failed to read temp file: %v", err)
-		}
-		output := string(content)
-
-		// Should have format: [TYPE] message (no timestamp prefix)
-		if !strings.Contains(output, "[PATH_TRAVERSAL_ATTEMPT] path traversal test") {
-			t.Errorf("Expected text format without timestamp, got: %s", output)
-		}
-	})
+	}
 }
 
 // TestAuditLoggerZeroBufferSizeClamped pins that an enabled AuditConfig with
@@ -717,63 +777,103 @@ func TestAuditLoggerCloseLeavesNoStrandedEvents(t *testing.T) {
 // VERIFY AUDIT EVENT
 // ============================================================================
 
-// TestVerifyAuditEvent pins sign→verify round-trip, bad-signature rejection
-// and malformed-entry rejection.
-func TestVerifyAuditEvent(t *testing.T) {
-	// Create a signer with predictable settings for testing
-	config := IntegrityConfig{
-		SecretKey:        make([]byte, 32),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: false, // Disable for predictable signatures
-		IncludeSequence:  false,
-		SignaturePrefix:  "[SIG:",
+// TestVerifyAuditEventTable merges VerifyAuditEvent coverage — sign→verify
+// round-trip (JSON-decodable and opaque payloads), bad-signature, missing
+// signature, nil-signer and empty-entry rejection — and pins the parsed
+// Event/RawEvent fields on the valid path.
+func TestVerifyAuditEventTable(t *testing.T) {
+	sharedSigner := newAuditTestSigner(t, false, false)
+
+	jsonPayload := `{"type":3,"message":"test message","severity":"ERROR"}`
+	// "TEST" is not a decodable AuditEventType, so the JSON parse inside
+	// VerifyAuditEvent must fail while the signature still verifies.
+	nonJSONPayload := `{"type":"TEST","message":"test message"}`
+
+	tests := []struct {
+		name      string
+		signer    func() *IntegritySigner // nil func = sharedSigner
+		entry     string
+		wantValid bool
+		check     func(t *testing.T, result *AuditVerificationResult)
+	}{
+		{
+			name:      "valid signed JSON event",
+			entry:     jsonPayload + sharedSigner.Sign(jsonPayload),
+			wantValid: true,
+			check: func(t *testing.T, result *AuditVerificationResult) {
+				t.Helper()
+				if result.Event == nil {
+					t.Fatalf("Event = nil, want decoded AuditEvent (RawEvent = %q)", result.RawEvent)
+				}
+				if result.Event.Type != AuditEventSecurityViolation {
+					t.Errorf("Event.Type = %v, want %v", result.Event.Type, AuditEventSecurityViolation)
+				}
+				if result.Event.Message != "test message" {
+					t.Errorf("Event.Message = %q, want %q", result.Event.Message, "test message")
+				}
+				if result.Event.Severity != AuditSeverityError {
+					t.Errorf("Event.Severity = %v, want %v", result.Event.Severity, AuditSeverityError)
+				}
+				if result.RawEvent != jsonPayload {
+					t.Errorf("RawEvent = %q, want %q (payload without signature)", result.RawEvent, jsonPayload)
+				}
+			},
+		},
+		{
+			name:      "valid signed non-JSON entry",
+			entry:     nonJSONPayload + sharedSigner.Sign(nonJSONPayload),
+			wantValid: true,
+			check: func(t *testing.T, result *AuditVerificationResult) {
+				t.Helper()
+				if result.Event != nil {
+					t.Errorf("Event = %+v, want nil (non-decodable payload must not parse)", result.Event)
+				}
+			},
+		},
+		{
+			name:      "invalid signature",
+			entry:     jsonPayload + "[SIG:invalid]",
+			wantValid: false,
+			check: func(t *testing.T, result *AuditVerificationResult) {
+				t.Helper()
+				if result.Error == nil {
+					t.Error("Error = nil, want a signature-mismatch error")
+				}
+			},
+		},
+		{
+			name:      "entry without signature",
+			entry:     "no_signature_here",
+			wantValid: false,
+		},
+		{
+			name:      "nil signer",
+			signer:    func() *IntegritySigner { return nil },
+			entry:     "test",
+			wantValid: false,
+		},
+		{
+			name:      "empty entry",
+			entry:     "",
+			wantValid: false,
+		},
 	}
 
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("Failed to create signer: %v", err)
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			signer := sharedSigner
+			if tt.signer != nil {
+				signer = tt.signer()
+			}
 
-	event := `{"type":"TEST","message":"test message"}`
-
-	// Sign the event; entry format: "message[SIG:...]" (no space between)
-	signature := signer.Sign(event)
-	signedEntry := event + signature
-
-	if result := VerifyAuditEvent(signedEntry, signer); !result.Valid {
-		t.Errorf("VerifyAuditEvent should return valid, got error: %v", result.Error)
-	}
-
-	// Invalid signature
-	invalidEntry := event + "[SIG:invalid]"
-	if result := VerifyAuditEvent(invalidEntry, signer); result.Valid {
-		t.Error("VerifyAuditEvent should return invalid for bad signature")
-	}
-
-	// Malformed entry (no signature)
-	malformedEntry := "no_signature_here"
-	if result := VerifyAuditEvent(malformedEntry, signer); result.Valid {
-		t.Error("VerifyAuditEvent should return invalid for entry without signature")
-	}
-}
-
-// TestVerifyAuditEventWithNilSigner pins nil-signer safety.
-func TestVerifyAuditEventWithNilSigner(t *testing.T) {
-	if result := VerifyAuditEvent("test", nil); result.Valid {
-		t.Error("VerifyAuditEvent with nil signer should return invalid")
-	}
-}
-
-// TestVerifyAuditEventWithEmptyEntry pins empty-entry rejection.
-func TestVerifyAuditEventWithEmptyEntry(t *testing.T) {
-	config, err := DefaultIntegrityConfigSafe()
-	if err != nil {
-		t.Fatalf("DefaultIntegrityConfigSafe error = %v", err)
-	}
-	signer, _ := NewIntegritySigner(config)
-
-	if result := VerifyAuditEvent("", signer); result.Valid {
-		t.Error("VerifyAuditEvent with empty entry should return invalid")
+			result := VerifyAuditEvent(tt.entry, signer)
+			if result.Valid != tt.wantValid {
+				t.Errorf("VerifyAuditEvent Valid = %v, want %v (result: %+v)", result.Valid, tt.wantValid, result)
+			}
+			if tt.check != nil {
+				tt.check(t, result)
+			}
+		})
 	}
 }
 
@@ -781,21 +881,318 @@ func TestVerifyAuditEventWithEmptyEntry(t *testing.T) {
 // AUDIT BOUNDARY
 // ============================================================================
 
-// TestAuditLoggerEmptyMessage pins empty-message audit events as valid.
-func TestAuditLoggerEmptyMessage(t *testing.T) {
-	cfg := DefaultAuditConfig()
-	logger, err := NewAuditLogger(cfg)
+// panicMeta is a hostile metadata value for the TEXT output branch: the TEXT
+// path fmt.Sprint's metadata values, so a value of this type exercises the
+// pipeline under a panicking Stringer.
+type panicMeta struct{}
+
+func (panicMeta) String() string { panic("audit metadata String panic") }
+
+// TestWriteEventSafePanicRecovery pins how the audit pipeline behaves under a
+// metadata value whose String() panics: fmt.Sprint ABSORBS the panic into the
+// %!v(PANIC=...) render verb, so the event is fully written (pinned actual
+// behavior — NOT the writeEventSafe recover branch, which fmt's absorption
+// makes unreachable from this trigger), no panic escapes the processing
+// goroutine, and the next event still writes.
+func TestWriteEventSafePanicRecovery(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "audit_panic.log")
+	f, err := os.Create(tmpFile)
 	if err != nil {
-		t.Fatalf("NewAuditLogger() error: %v", err)
+		t.Fatalf("Failed to create temp file: %v", err)
+	}
+	defer func() { _ = f.Close() }() // best-effort cleanup
+
+	config := AuditConfig{
+		Enabled:         true,
+		Output:          f,
+		BufferSize:      100,
+		JSONFormat:      false, // TEXT branch evaluates fmt.Sprint(event.Metadata[k])
+		MinimumSeverity: AuditSeverityInfo,
 	}
 
-	// Should not panic with empty message
-	logger.Log(AuditEvent{Type: AuditEventInputSanitized, Message: ""})
+	al, err := NewAuditLogger(config)
+	if err != nil {
+		t.Fatalf("NewAuditLogger() error = %v", err)
+	}
 
-	stats := logger.Stats()
+	al.Log(AuditEvent{
+		Type:     AuditEventSecurityViolation,
+		Message:  "panicking event",
+		Metadata: map[string]any{"boom": panicMeta{}},
+		Severity: AuditSeverityError,
+	})
+	al.Log(AuditEvent{
+		Type:     AuditEventSecurityViolation,
+		Message:  "healthy event",
+		Severity: AuditSeverityError,
+	})
+
+	// If the panic escaped the processing goroutine, the test binary would
+	// crash before reaching these assertions.
+	if err := al.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	stats := al.Stats()
+	if stats.TotalEvents != 2 {
+		t.Errorf("TotalEvents = %d, want 2 (both events are counted)", stats.TotalEvents)
+	}
+	if stats.WriteFailures != 0 {
+		t.Errorf("WriteFailures = %d, want 0 (fmt's panic absorption means the write succeeds)", stats.WriteFailures)
+	}
+
+	content, err := os.ReadFile(tmpFile)
+	if err != nil {
+		t.Fatalf("Failed to read temp file: %v", err)
+	}
+	output := string(content)
+	// fmt.Sprint renders the panicking Stringer inline instead of propagating.
+	if !strings.Contains(output, "boom=%!v(PANIC=String method: audit metadata String panic)") {
+		t.Errorf("Panicking Stringer must be absorbed as a %%!v(PANIC=...) verb, got: %s", output)
+	}
+	if !strings.Contains(output, "healthy event") {
+		t.Errorf("Processing must continue after a panicking Stringer; healthy event missing, got: %s", output)
+	}
+}
+
+// TestWriteEventSafeJSONEncodeError pins the JSON encode-failure branch: a
+// metadata NaN is rejected by encoding/json, so the event must be counted as
+// a write failure (and in TotalEvents) while nothing reaches the output file.
+func TestWriteEventSafeJSONEncodeError(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "audit_nan.log")
+	f, err := os.Create(tmpFile)
+	if err != nil {
+		t.Fatalf("Failed to create temp file: %v", err)
+	}
+	defer func() { _ = f.Close() }() // best-effort cleanup
+
+	config := AuditConfig{
+		Enabled:         true,
+		Output:          f,
+		BufferSize:      100,
+		JSONFormat:      true,
+		MinimumSeverity: AuditSeverityInfo,
+	}
+
+	al, err := NewAuditLogger(config)
+	if err != nil {
+		t.Fatalf("NewAuditLogger() error = %v", err)
+	}
+
+	al.Log(AuditEvent{
+		Type:     AuditEventSecurityViolation,
+		Message:  "nan metadata event",
+		Metadata: map[string]any{"ratio": math.NaN()},
+		Severity: AuditSeverityError,
+	})
+
+	if err := al.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	stats := al.Stats()
 	if stats.TotalEvents != 1 {
-		t.Errorf("Expected 1 event, got %d", stats.TotalEvents)
+		t.Errorf("TotalEvents = %d, want 1 (the event is counted even though its write failed)", stats.TotalEvents)
 	}
+	if stats.WriteFailures != 1 {
+		t.Errorf("WriteFailures = %d, want 1 (encode failure must count as a write failure)", stats.WriteFailures)
+	}
+
+	content, err := os.ReadFile(tmpFile)
+	if err != nil {
+		t.Fatalf("Failed to read temp file: %v", err)
+	}
+	if got := strings.TrimSpace(string(content)); got != "" {
+		t.Errorf("Failed event must not reach the output, got: %s", got)
+	}
+}
+
+// TestWriteEventSafeRecoverCountsFailure pins the F-J loss-accounting fix: a
+// panic that escapes writeEvent is swallowed by the recover, but the event was
+// already counted in TotalEvents when accepted, so the recover path must
+// increment writeFailures instead of recording the event as silently lost.
+// The branch is driven white-box (writeEventSafe called directly): a nil
+// config makes writeEvent panic on its first field access.
+func TestWriteEventSafeRecoverCountsFailure(t *testing.T) {
+	al := &AuditLogger{} // config nil: writeEvent dereferences it and panics
+
+	al.writeEventSafe(AuditEvent{
+		Type:     AuditEventSecurityViolation,
+		Message:  "event whose processing panics",
+		Severity: AuditSeverityError,
+	})
+
+	if got := al.writeFailures.Load(); got != 1 {
+		t.Errorf("writeFailures after a recovered event panic = %d, want 1", got)
+	}
+}
+
+// TestAuditLoggerCloseRetainsByType pins the F-J Close contract: byType
+// entries survive Close (bounded by the event-type enum), so post-close
+// Stats() stays coherent with the persisted TotalEvents instead of losing its
+// breakdown.
+func TestAuditLoggerCloseRetainsByType(t *testing.T) {
+	al, err := NewAuditLogger(AuditConfig{
+		Enabled:         true,
+		BufferSize:      100,
+		MinimumSeverity: AuditSeverityInfo,
+	})
+	if err != nil {
+		t.Fatalf("NewAuditLogger() error = %v", err)
+	}
+
+	al.Log(AuditEvent{Type: AuditEventSecurityViolation, Severity: AuditSeverityError})
+	al.Log(AuditEvent{Type: AuditEventRateLimitExceeded, Severity: AuditSeverityWarning})
+
+	if err := al.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	stats := al.Stats()
+	if stats.TotalEvents != 2 {
+		t.Errorf("TotalEvents after Close = %d, want 2", stats.TotalEvents)
+	}
+	if got := stats.ByType[AuditEventSecurityViolation]; got != 1 {
+		t.Errorf("ByType[SecurityViolation] after Close = %d, want 1 (retained, not cleared)", got)
+	}
+	if got := stats.ByType[AuditEventRateLimitExceeded]; got != 1 {
+		t.Errorf("ByType[RateLimitExceeded] after Close = %d, want 1 (retained, not cleared)", got)
+	}
+}
+
+// TestSignedAuditOutputEndToEnd is the first end-to-end coverage of the
+// IntegritySigner branch in writeEvent: with a signer configured, every JSON
+// and TEXT output line must carry a verifiable signature, round-trip the
+// logged event, and a tampered line must fail verification.
+func TestSignedAuditOutputEndToEnd(t *testing.T) {
+	signer := newAuditTestSigner(t, true, true)
+
+	events := []AuditEvent{
+		{Type: AuditEventSecurityViolation, Message: "signed security event", Severity: AuditSeverityError},
+		{Type: AuditEventSensitiveDataRedacted, Message: "signed redaction event", Pattern: `\b\d{16}\b`, Field: "password", Severity: AuditSeverityInfo},
+		{Type: AuditEventReDoSAttempt, Message: "tamper-target-unique", Severity: AuditSeverityCritical},
+	}
+
+	// writeSigned logs the fixed event set with the shared signer and returns
+	// the flushed output lines; Close makes the file complete without a sleep.
+	writeSigned := func(t *testing.T, jsonFormat bool) []string {
+		t.Helper()
+		tmpFile := filepath.Join(t.TempDir(), "audit_signed.log")
+		f, err := os.Create(tmpFile)
+		if err != nil {
+			t.Fatalf("Failed to create temp file: %v", err)
+		}
+		defer func() { _ = f.Close() }() // best-effort cleanup
+
+		config := AuditConfig{
+			Enabled:          true,
+			Output:           f,
+			BufferSize:       100,
+			IncludeTimestamp: false, // keeps the TEXT layout deterministic
+			JSONFormat:       jsonFormat,
+			MinimumSeverity:  AuditSeverityInfo,
+			IntegritySigner:  signer,
+		}
+
+		al, err := NewAuditLogger(config)
+		if err != nil {
+			t.Fatalf("NewAuditLogger() error = %v", err)
+		}
+
+		for _, ev := range events {
+			al.Log(ev)
+		}
+		if err := al.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+
+		content, err := os.ReadFile(tmpFile)
+		if err != nil {
+			t.Fatalf("Failed to read temp file: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(content)), "\n")
+		if len(lines) != len(events) {
+			t.Fatalf("Got %d output lines, want %d (output: %s)", len(lines), len(events), content)
+		}
+		return lines
+	}
+
+	t.Run("JSON lines verify and round-trip", func(t *testing.T) {
+		for i, line := range writeSigned(t, true) {
+			result := VerifyAuditEvent(line, signer)
+			if !result.Valid {
+				t.Fatalf("Line %d failed verification: %v (line: %s)", i, result.Error, line)
+			}
+			if !strings.Contains(line, "[SIG:") {
+				t.Errorf("Line %d missing signature block: %s", i, line)
+			}
+			if result.Event == nil {
+				t.Fatalf("Line %d Event = nil, want decoded AuditEvent (line: %s)", i, line)
+			}
+			if result.Event.Type != events[i].Type || result.Event.Message != events[i].Message {
+				t.Errorf("Line %d round-trip = (type %v, message %q), want (type %v, message %q)",
+					i, result.Event.Type, result.Event.Message, events[i].Type, events[i].Message)
+			}
+		}
+	})
+
+	t.Run("tampered JSON line fails verification", func(t *testing.T) {
+		lines := writeSigned(t, true)
+		if !strings.Contains(lines[2], "tamper-target-unique") {
+			t.Fatalf("Tamper target not found in line: %s", lines[2])
+		}
+		tampered := strings.Replace(lines[2], "tamper-target-unique", "tamper-target-tampered", 1)
+		if result := VerifyAuditEvent(tampered, signer); result.Valid {
+			t.Error("VerifyAuditEvent accepted a tampered line")
+		}
+	})
+
+	t.Run("TEXT line verifies", func(t *testing.T) {
+		// TEXT layout with timestamps disabled:
+		// "[TYPE] message severity=..." + " " + signature.
+		lines := writeSigned(t, false)
+		result := VerifyAuditEvent(lines[0], signer)
+		if !result.Valid {
+			t.Fatalf("VerifyAuditEvent(TEXT line) failed: %v (line: %s)", result.Error, lines[0])
+		}
+		wantRaw := "[SECURITY_VIOLATION] signed security event severity=ERROR"
+		if result.RawEvent != wantRaw {
+			t.Errorf("RawEvent = %q, want %q", result.RawEvent, wantRaw)
+		}
+	})
+}
+
+// TestAuditConfigValidateNegativeBufferSize pins AuditConfig.Validate: a
+// negative BufferSize must be rejected by NewAuditLogger, while the smallest
+// valid buffer (1) constructs successfully and is kept verbatim.
+func TestAuditConfigValidateNegativeBufferSize(t *testing.T) {
+	cfg := DefaultAuditConfig()
+	cfg.BufferSize = -1
+
+	al, err := NewAuditLogger(cfg)
+	if err == nil {
+		if al != nil {
+			_ = al.Close() // best-effort cleanup on unexpected success
+		}
+		t.Fatal("NewAuditLogger(negative BufferSize) error = nil, want rejection")
+	}
+	if al != nil {
+		t.Errorf("NewAuditLogger(negative BufferSize) logger = %v, want nil", al)
+	}
+	if !strings.Contains(err.Error(), "non-negative") {
+		t.Errorf("Error %q should mention non-negative", err.Error())
+	}
+
+	okCfg := DefaultAuditConfig()
+	okCfg.BufferSize = 1
+	al, err = NewAuditLogger(okCfg)
+	if err != nil {
+		t.Fatalf("NewAuditLogger(BufferSize=1) error = %v", err)
+	}
+	if got := al.Stats().BufferSize; got != 1 {
+		t.Errorf("BufferSize = %d, want 1 (smallest valid buffer must not be clamped)", got)
+	}
+	_ = al.Close() // best-effort cleanup
 }
 
 // ============================================================================
@@ -833,45 +1230,21 @@ func TestIntegrityConfigMarshalJSON(t *testing.T) {
 	}
 }
 
-// TestIntegritySignerBoundaryKeys pins the SecretKey length validation.
-func TestIntegritySignerBoundaryKeys(t *testing.T) {
-	tests := []struct {
-		name    string
-		key     []byte
-		wantErr bool
-	}{
-		{"EmptyKey", []byte{}, true},
-		{"ShortKey_16bytes", make([]byte, 16), true},
-		{"ExactMinKey_32bytes", make([]byte, 32), false},
-		{"AboveMinKey_33bytes", make([]byte, 33), false},
-		{"LongKey_64bytes", make([]byte, 64), false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			config := IntegrityConfig{
-				SecretKey:     tt.key,
-				HashAlgorithm: HashAlgorithmSHA256,
-			}
-			_, err := NewIntegritySigner(config)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("NewIntegritySigner(keyLen=%d) error = %v, wantErr %v", len(tt.key), err, tt.wantErr)
-			}
-		})
-	}
-}
-
-// TestIntegritySignerSignEmptyMessage pins Sign on an empty message.
-func TestIntegritySignerSignEmptyMessage(t *testing.T) {
-	config, err := DefaultIntegrityConfigSafe()
+// newAuditTestSigner builds an IntegritySigner with a fixed 32-byte key and
+// the "[SIG:" prefix for the tests in this file.
+func newAuditTestSigner(t *testing.T, includeTimestamp, includeSequence bool) *IntegritySigner {
+	t.Helper()
+	signer, err := NewIntegritySigner(IntegrityConfig{
+		SecretKey:        make([]byte, 32),
+		HashAlgorithm:    HashAlgorithmSHA256,
+		IncludeTimestamp: includeTimestamp,
+		IncludeSequence:  includeSequence,
+		SignaturePrefix:  "[SIG:",
+	})
 	if err != nil {
-		t.Fatalf("DefaultIntegrityConfigSafe error = %v", err)
+		t.Fatalf("NewIntegritySigner() error = %v", err)
 	}
-	signer, _ := NewIntegritySigner(config)
-
-	if sig := signer.Sign(""); sig == "" {
-		t.Error("Sign('') should produce a non-empty signature")
-	}
+	return signer
 }
 
 // TestIntegritySignerResetSequenceNil pins nil-receiver safety.
@@ -893,10 +1266,17 @@ func TestIntegrityConfigCloneCompleteness(t *testing.T) {
 
 	cloned := original.Clone()
 
+	// SecretKey is the only field Clone deep-copies (integrity.go Clone): the
+	// copied value must arrive intact and stay independent of the original's bytes.
+	if string(cloned.SecretKey) != strings.Repeat("x", 32) {
+		t.Errorf("cloned SecretKey = %q, want the copied 32-byte key", cloned.SecretKey)
+	}
+
 	// Modify original
 	original.HashAlgorithm = HashAlgorithm(99) // invalid but non-zero
 	original.IncludeTimestamp = false
 	original.SignaturePrefix = "[CUSTOM:"
+	original.SecretKey[0] = 'X'
 
 	if cloned.HashAlgorithm == HashAlgorithm(99) {
 		t.Error("Clone should be independent: HashAlgorithm")
@@ -907,166 +1287,296 @@ func TestIntegrityConfigCloneCompleteness(t *testing.T) {
 	if cloned.SignaturePrefix == "[CUSTOM:" {
 		t.Error("Clone should be independent: SignaturePrefix")
 	}
-}
-
-func TestIntegritySigner_Sign(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:        make([]byte, 32),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: true,
-		IncludeSequence:  true,
-		SignaturePrefix:  "[SIG:",
-	}
-
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
-
-	message := "Test log message"
-	signature := signer.Sign(message)
-
-	if signature == "" {
-		t.Error("Sign() returned empty signature")
-	}
-	if !strings.HasPrefix(signature, "[SIG:") {
-		t.Errorf("Sign() signature should start with prefix, got %s", signature)
-	}
-	if !strings.HasSuffix(signature, "]") {
-		t.Errorf("Sign() signature should end with ], got %s", signature)
+	if cloned.SecretKey[0] == 'X' {
+		t.Error("Clone should be independent: SecretKey (deep copy)")
 	}
 }
 
-func TestIntegritySigner_SignFields(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:        make([]byte, 32),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: true,
-		IncludeSequence:  true,
+// TestIntegritySignerSignTable merges the Sign/SignFields/empty-message
+// coverage: every row must produce a non-empty, "[SIG:"-prefixed,
+// bracket-terminated signature.
+func TestIntegritySignerSignTable(t *testing.T) {
+	tests := []struct {
+		name      string
+		message   string
+		viaFields bool
+		fields    []Field
+	}{
+		{"message with timestamp and sequence", "Test log message", false, nil},
+		{"sign fields folds key=value pairs", "Test message", true, []Field{
+			String("user", "test"),
+			String("action", "login"),
+		}},
+		{"empty message", "", false, nil},
 	}
 
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			signer := newAuditTestSigner(t, true, true)
 
-	fields := []Field{
-		String("user", "test"),
-		String("action", "login"),
-	}
+			var signature string
+			if tt.viaFields {
+				signature = signer.SignFields(tt.message, tt.fields)
+			} else {
+				signature = signer.Sign(tt.message)
+			}
 
-	signature := signer.SignFields("Test message", fields)
-
-	if signature == "" {
-		t.Error("SignFields() returned empty signature")
-	}
-}
-
-func TestIntegritySigner_Verify(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:        make([]byte, 32),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: false, // Disable for predictable signatures
-		IncludeSequence:  false,
-		SignaturePrefix:  "[SIG:",
-	}
-
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
-
-	message := "Test log message"
-	signature := signer.Sign(message)
-	entry := message + signature
-
-	result, err := signer.Verify(entry)
-	if err != nil {
-		t.Fatalf("Verify() error = %v", err)
-	}
-
-	if result == nil {
-		t.Fatal("Verify() returned nil result")
-	}
-	if !result.Valid {
-		t.Errorf("Verify() of a correctly signed entry should be Valid, got %+v", result)
+			if signature == "" {
+				t.Error("signature returned empty")
+			}
+			if !strings.HasPrefix(signature, "[SIG:") {
+				t.Errorf("signature should start with prefix, got %s", signature)
+			}
+			if !strings.HasSuffix(signature, "]") {
+				t.Errorf("signature should end with ], got %s", signature)
+			}
+		})
 	}
 }
 
-func TestIntegritySigner_VerifyNoSignature(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:        make([]byte, 32),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: false,
-		IncludeSequence:  false,
-		SignaturePrefix:  "[SIG:",
+// TestIntegritySignerVerifyTable merges the Verify coverage: direct-concat and
+// space-separated round-trips, no-signature and tamper rejection, and message
+// extraction (including a message that itself ends with a space).
+func TestIntegritySignerVerifyTable(t *testing.T) {
+	tests := []struct {
+		name             string
+		includeTimestamp bool
+		includeSequence  bool
+		message          string
+		buildEntry       func(signer *IntegritySigner, message string) string
+		wantValid        bool
+		wantMessage      string // extracted message expected on the result
+	}{
+		{
+			name:       "direct concat round-trip",
+			message:    "Test log message",
+			buildEntry: func(s *IntegritySigner, msg string) string { return msg + s.Sign(msg) },
+			wantValid:  true,
+			// Verify reports the message WITHOUT the signature block.
+			wantMessage: "Test log message",
+		},
+		{
+			name:       "entry without signature",
+			message:    "Test log message without signature",
+			buildEntry: func(_ *IntegritySigner, msg string) string { return msg },
+			wantValid:  false,
+			// No-signature entries come back with the whole entry as Message.
+			wantMessage: "Test log message without signature",
+		},
+		{
+			name:             "space separator round-trip",
+			includeTimestamp: true,
+			includeSequence:  true,
+			message:          "audit event line",
+			buildEntry:       func(s *IntegritySigner, msg string) string { return msg + " " + s.Sign(msg) },
+			wantValid:        true,
+			// writeEvent composes "message + \" \" + signature"; Verify must
+			// strip the separator and report the bare message.
+			wantMessage: "audit event line",
+		},
+		{
+			name:             "tampered with space separator",
+			includeTimestamp: true,
+			includeSequence:  true,
+			message:          "audit event line",
+			buildEntry:       func(s *IntegritySigner, msg string) string { return msg + "!" + " " + s.Sign(msg) },
+			wantValid:        false,
+		},
+		{
+			name:       "message ends with space, direct concat",
+			message:    "trailing space ",
+			buildEntry: func(s *IntegritySigner, msg string) string { return msg + s.Sign(msg) },
+			wantValid:  true,
+			// Only the single-separator retry may be stripped, never the
+			// message's own trailing bytes.
+			wantMessage: "trailing space ",
+		},
 	}
 
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			signer := newAuditTestSigner(t, tt.includeTimestamp, tt.includeSequence)
+			entry := tt.buildEntry(signer, tt.message)
 
-	entry := "Test log message without signature"
-
-	result, err := signer.Verify(entry)
-	if err != nil {
-		t.Fatalf("Verify() error = %v", err)
-	}
-
-	if result.Valid {
-		t.Error("Verify() should return Valid=false for entry without signature")
+			result, err := signer.Verify(entry)
+			if err != nil {
+				t.Fatalf("Verify() error = %v", err)
+			}
+			if result == nil {
+				t.Fatal("Verify() returned nil result")
+			}
+			if result.Valid != tt.wantValid {
+				t.Errorf("Verify() Valid = %v, want %v (result: %+v)", result.Valid, tt.wantValid, result)
+			}
+			if tt.wantMessage != "" && result.Message != tt.wantMessage {
+				t.Errorf("Verify() Message = %q, want %q", result.Message, tt.wantMessage)
+			}
+		})
 	}
 }
 
-func TestIntegritySigner_GetSequence(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:       make([]byte, 32),
-		HashAlgorithm:   HashAlgorithmSHA256,
-		IncludeSequence: true,
-	}
+// TestIntegritySignerSequenceLifecycle pins the monotonic sequence counter:
+// it starts at 0, advances once per Sign, and ResetSequence returns it to 0
+// (test/init use only — no signing may be in flight).
+func TestIntegritySignerSequenceLifecycle(t *testing.T) {
+	signer := newAuditTestSigner(t, false, true)
 
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
-
-	if signer.GetSequence() != 0 {
-		t.Errorf("Initial sequence should be 0, got %d", signer.GetSequence())
+	if got := signer.GetSequence(); got != 0 {
+		t.Errorf("Initial sequence should be 0, got %d", got)
 	}
 
 	signer.Sign("message 1")
-	if signer.GetSequence() != 1 {
-		t.Errorf("Sequence should be 1 after one sign, got %d", signer.GetSequence())
+	if got := signer.GetSequence(); got != 1 {
+		t.Errorf("Sequence should be 1 after one sign, got %d", got)
 	}
 
 	signer.Sign("message 2")
-	if signer.GetSequence() != 2 {
-		t.Errorf("Sequence should be 2 after two signs, got %d", signer.GetSequence())
-	}
-}
-
-func TestIntegritySigner_ResetSequence(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:       make([]byte, 32),
-		HashAlgorithm:   HashAlgorithmSHA256,
-		IncludeSequence: true,
-	}
-
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
-
-	signer.Sign("message 1")
-	signer.Sign("message 2")
-	if signer.GetSequence() != 2 {
-		t.Fatalf("Sequence should be 2, got %d", signer.GetSequence())
+	if got := signer.GetSequence(); got != 2 {
+		t.Errorf("Sequence should be 2 after two signs, got %d", got)
 	}
 
 	signer.ResetSequence()
-	if signer.GetSequence() != 0 {
-		t.Errorf("Sequence should be 0 after reset, got %d", signer.GetSequence())
+	if got := signer.GetSequence(); got != 0 {
+		t.Errorf("Sequence should be 0 after reset, got %d", got)
+	}
+}
+
+// TestIntegrityVerifyRejectsTrailingContent pins the F-B trust boundary:
+// content after the signature's closing bracket is attacker-controlled and
+// never authenticated — only a bare end of line may follow it. The rule
+// covers the legacy (metadata-less) format too, since the tail check runs
+// before the format dispatch.
+func TestIntegrityVerifyRejectsTrailingContent(t *testing.T) {
+	signer := newAuditTestSigner(t, true, true)
+	msg := "audit tail boundary"
+
+	tests := []struct {
+		name      string
+		entry     string
+		wantValid bool
+	}{
+		{"no tail verifies", msg + signer.Sign(msg), true},
+		{"newline tail verifies (Fprintln output)", msg + " " + signer.Sign(msg) + "\n", true},
+		{"CRLF tail verifies", msg + " " + signer.Sign(msg) + "\r\n", true},
+		{"arbitrary text tail rejects", msg + " " + signer.Sign(msg) + " appended by attacker", false},
+		{"appended second signature rejects", msg + " " + signer.Sign(msg) + signer.Sign(msg), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := signer.Verify(tt.entry)
+			if err != nil {
+				t.Fatalf("Verify() error = %v", err)
+			}
+			if res.Valid != tt.wantValid {
+				t.Errorf("Verify() Valid = %v, want %v (Message = %q)", res.Valid, tt.wantValid, res.Message)
+			}
+			if tt.wantValid && res.Message != msg {
+				t.Errorf("Verify() Message = %q, want %q", res.Message, msg)
+			}
+		})
+	}
+
+	// Legacy format (base64 signature without metadata): clean line verifies,
+	// trailing content rejects through the same pre-dispatch rule.
+	legacy := "[SIG:" + base64.RawURLEncoding.EncodeToString(signer.expectedSignature(msg, "", "")) + "]"
+	if res, err := signer.Verify(msg + " " + legacy); err != nil || !res.Valid {
+		t.Errorf("clean legacy entry: Valid=%v err=%v, want valid", res.Valid, err)
+	}
+	if res, err := signer.Verify(msg + " " + legacy + " trailing"); err != nil || res.Valid {
+		t.Errorf("legacy entry with trailing content: Valid=%v err=%v, want invalid", res.Valid, err)
+	}
+}
+
+// TestIntegrityVerifyFlagIndependentPayload pins the F-C fix: the signed
+// payload is rebuilt from the timestamp/sequence strings embedded IN the
+// signature, so a signer/verifier IncludeTimestamp/IncludeSequence mismatch
+// (shared key) no longer rejects, and the fields still decode into
+// LogIntegrity whenever the signature carries them.
+func TestIntegrityVerifyFlagIndependentPayload(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	build := func(t *testing.T, includeTs, includeSeq bool) *IntegritySigner {
+		t.Helper()
+		signer, err := NewIntegritySigner(IntegrityConfig{
+			SecretKey:        append([]byte(nil), key...), // fresh copy per signer
+			HashAlgorithm:    HashAlgorithmSHA256,
+			IncludeTimestamp: includeTs,
+			IncludeSequence:  includeSeq,
+			SignaturePrefix:  "[SIG:",
+		})
+		if err != nil {
+			t.Fatalf("NewIntegritySigner() error = %v", err)
+		}
+		return signer
+	}
+
+	tests := []struct {
+		name                string
+		signTs, signSeq     bool
+		verifyTs, verifySeq bool
+	}{
+		{"signer sequence only, verifier flags off", false, true, false, false},
+		{"signer flags off, verifier sequence", false, false, false, true},
+		{"signer timestamp only, verifier flags off", true, false, false, false},
+		{"signer both, verifier both off", true, true, false, false},
+		{"signer both off, verifier both", false, false, true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			signer := build(t, tt.signTs, tt.signSeq)
+			verifier := build(t, tt.verifyTs, tt.verifySeq)
+			msg := "cross-flag payload"
+			entry := msg + " " + signer.Sign(msg)
+
+			res, err := verifier.Verify(entry)
+			if err != nil {
+				t.Fatalf("Verify() error = %v", err)
+			}
+			if !res.Valid {
+				t.Fatalf("Verify() Valid = false, want true across flag mismatch (Message = %q)", res.Message)
+			}
+			if res.Message != msg {
+				t.Errorf("Verify() Message = %q, want %q", res.Message, msg)
+			}
+			// Fields decode from the signature regardless of the verifier's flags.
+			if tt.signSeq && res.Sequence == 0 {
+				t.Error("Sequence not decoded from the signature")
+			}
+			if tt.signTs && res.Timestamp.IsZero() {
+				t.Error("Timestamp not decoded from the signature")
+			}
+		})
+	}
+}
+
+// TestIntegritySignerZeroDisposal pins the F-D disposal path: Zero clears the
+// key material and disables the signer, subsequent Sign/Verify behave exactly
+// like a zero-value signer, and a second Zero is a no-op.
+func TestIntegritySignerZeroDisposal(t *testing.T) {
+	signer := newAuditTestSigner(t, true, true)
+	msg := "dispose me"
+	if signer.Sign(msg) == "" {
+		t.Fatal("Sign returned empty before Zero")
+	}
+
+	signer.Zero()
+
+	if got := signer.Sign(msg); got != "" {
+		t.Errorf("Sign after Zero = %q, want empty (uninitialized-signer path)", got)
+	}
+	if _, err := signer.Verify(msg); err == nil {
+		t.Error("Verify after Zero error = nil, want the not-initialized error")
+	}
+
+	signer.Zero() // second call: no panic, state unchanged
+	if got := signer.Sign(msg); got != "" {
+		t.Errorf("Sign after second Zero = %q, want empty", got)
+	}
+	if _, err := signer.Verify(msg); err == nil {
+		t.Error("Verify after second Zero error = nil, want the not-initialized error")
 	}
 }
 
@@ -1095,38 +1605,7 @@ func TestIntegritySigner_Stats(t *testing.T) {
 	}
 }
 
-func TestIntegritySigner_NilSafety(t *testing.T) {
-	var signer *IntegritySigner
-
-	// Should not panic
-	signature := signer.Sign("test")
-	if signature != "" {
-		t.Error("Nil signer should return empty signature")
-	}
-
-	signature = signer.SignFields("test", nil)
-	if signature != "" {
-		t.Error("Nil signer should return empty signature")
-	}
-
-	result, err := signer.Verify("test")
-	if err == nil {
-		t.Error("Nil signer should return error")
-	}
-	if result != nil {
-		t.Error("Nil signer should return nil result")
-	}
-
-	seq := signer.GetSequence()
-	if seq != 0 {
-		t.Errorf("Nil signer should return 0 sequence, got %d", seq)
-	}
-
-	stats := signer.Stats()
-	if stats.Algorithm != "" || stats.Sequence != 0 {
-		t.Error("Nil signer should return empty stats")
-	}
-}
+// unique nil-receiver calls consolidated into TestSEC003NilReceiverComponentSafety (panic_safety_test.go)
 
 func TestNewIntegritySigner_NilConfig(t *testing.T) {
 	// Calling with generated default config
@@ -1141,31 +1620,6 @@ func TestNewIntegritySigner_NilConfig(t *testing.T) {
 
 	if signer == nil {
 		t.Fatal("NewIntegritySigner should not return nil")
-	}
-}
-
-// TestIntegritySignerBoundaryKeys (regression_test.go) asserts the same
-// 16-byte rejection inside its empty/16/32/33/64-byte key table.
-
-func TestIntegrityConfig_Clone(t *testing.T) {
-	original := IntegrityConfig{
-		SecretKey:        []byte("test-key-32-bytes-long-enough!!"),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: true,
-		IncludeSequence:  false,
-		SignaturePrefix:  "[CUSTOM:",
-	}
-
-	cloned := original.Clone()
-
-	if string(cloned.SecretKey) != string(original.SecretKey) {
-		t.Error("SecretKey should be copied")
-	}
-
-	// Modify original
-	original.SecretKey[0] = 'X'
-	if cloned.SecretKey[0] == 'X' {
-		t.Error("Clone should not be affected by original modifications")
 	}
 }
 
@@ -1221,80 +1675,6 @@ func TestHashAlgorithm_String(t *testing.T) {
 	}, HashAlgorithm.String)
 }
 
-func TestIntegritySigner_VerifyWithSpaceSeparator(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:        make([]byte, 32),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: true,
-		IncludeSequence:  true,
-		SignaturePrefix:  "[SIG:",
-	}
-
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
-
-	message := "audit event line"
-	sig := signer.Sign(message)
-
-	// AuditLogger.writeEvent composes entries as message + " " + signature.
-	// Verify must accept this form and report the message WITHOUT the separator.
-	entry := message + " " + sig
-	result, err := signer.Verify(entry)
-	if err != nil {
-		t.Fatalf("Verify() error = %v", err)
-	}
-	if !result.Valid {
-		t.Error("Verify() should accept an entry with a space-separated signature")
-	}
-	if result.Message != message {
-		t.Errorf("Message = %q, want %q", result.Message, message)
-	}
-
-	// Tampering must still be detected in the separator form.
-	tampered := message + "!" + " " + sig
-	result, err = signer.Verify(tampered)
-	if err != nil {
-		t.Fatalf("Verify() error = %v", err)
-	}
-	if result.Valid {
-		t.Error("Verify() should reject a tampered message")
-	}
-}
-
-func TestIntegritySigner_VerifyMessageEndingWithSpace(t *testing.T) {
-	config := IntegrityConfig{
-		SecretKey:        make([]byte, 32),
-		HashAlgorithm:    HashAlgorithmSHA256,
-		IncludeTimestamp: false,
-		IncludeSequence:  false,
-		SignaturePrefix:  "[SIG:",
-	}
-
-	signer, err := NewIntegritySigner(config)
-	if err != nil {
-		t.Fatalf("NewIntegritySigner() error = %v", err)
-	}
-
-	// A message that itself ends with a space, signed directly (no separator):
-	// only the single-separator retry must be stripped, never the message's own
-	// trailing bytes.
-	message := "trailing space "
-	sig := signer.Sign(message)
-
-	result, err := signer.Verify(message + sig)
-	if err != nil {
-		t.Fatalf("Verify() error = %v", err)
-	}
-	if !result.Valid {
-		t.Error("Verify() should accept a directly-concatenated entry whose message ends with a space")
-	}
-	if result.Message != message {
-		t.Errorf("Message = %q, want %q", result.Message, message)
-	}
-}
-
 // ============================================================================
 // AUDIT SEVERITY JSON ROUND-TRIP / INTEGRITY VALIDATE BOUNDARIES
 // ============================================================================
@@ -1346,6 +1726,8 @@ func TestIntegrityConfigValidateBoundary(t *testing.T) {
 		{"valid minimal", IntegrityConfig{SecretKey: make([]byte, 32), HashAlgorithm: HashAlgorithmSHA256}, false},
 		{"short key", IntegrityConfig{SecretKey: make([]byte, 31), HashAlgorithm: HashAlgorithmSHA256}, true},
 		{"nil key", IntegrityConfig{HashAlgorithm: HashAlgorithmSHA256}, true},
+		{"above-min key 33 bytes", IntegrityConfig{SecretKey: make([]byte, 33), HashAlgorithm: HashAlgorithmSHA256}, false},
+		{"long key 64 bytes", IntegrityConfig{SecretKey: make([]byte, 64), HashAlgorithm: HashAlgorithmSHA256}, false},
 		{"unknown algorithm", IntegrityConfig{SecretKey: make([]byte, 32), HashAlgorithm: HashAlgorithm(99)}, true},
 		{"] prefix can never verify", IntegrityConfig{SecretKey: make([]byte, 32), HashAlgorithm: HashAlgorithmSHA256, SignaturePrefix: "]"}, true},
 		{"valid custom prefix", IntegrityConfig{SecretKey: make([]byte, 32), HashAlgorithm: HashAlgorithmSHA256, SignaturePrefix: "[SIG:"}, false},

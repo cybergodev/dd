@@ -60,7 +60,8 @@ type FatalHandler func()
 
 // WriteErrorHandler is called when a write operation to an io.Writer fails.
 // The handler receives the writer that failed and the error that occurred.
-// If no handler is set, write errors are silently ignored.
+// If no handler is set, write errors are silently ignored BY THE HANDLER LAYER —
+// HookOnError hooks (if any are registered) still observe every write error.
 type WriteErrorHandler func(writer io.Writer, err error)
 
 // LevelResolver is a function that determines the effective log level at runtime,
@@ -226,8 +227,11 @@ func newFromInternalConfig(config *internalConfig) (*Logger, error) {
 	// Initialize writers pointer with empty slice
 	l.writersPtr.Store(&initialWriters)
 
+	// Copied to a local so the stored pointer does not keep the whole
+	// internalConfig alive (same discipline as the levelResolver below).
 	if config.writeErrorHandler != nil {
-		l.writeErrorHandler.Store(&config.writeErrorHandler)
+		handler := config.writeErrorHandler
+		l.writeErrorHandler.Store(&handler)
 	}
 
 	// Install the constructor-configured level resolver (Config.LevelResolver).
@@ -438,7 +442,9 @@ func (l *Logger) safeResolveLevel(resolver LevelResolver) (level LogLevel) {
 // Level Methods
 // ============================================================================
 
-// GetLevel returns the current log level (thread-safe).
+// GetLevel returns the configured static log level (thread-safe).
+// A LevelResolver is NOT consulted: the gate in effect is dynamic, so use
+// IsLevelEnabled to test whether a level would actually pass when a resolver is installed.
 func (l *Logger) GetLevel() LogLevel {
 	if l == nil {
 		return LevelDebug
@@ -610,6 +616,13 @@ func (l *Logger) SetContextExtractors(extractors ...ContextExtractor) error {
 		return ErrLoggerClosed
 	}
 
+	// Same mutex discipline as AddContextExtractor and SetHooks: the whole-replace
+	// store is part of the Clone-Modify-Store sequence contextExtractorsMu protects,
+	// so a concurrent AddContextExtractor cannot interleave its clone-modify-store
+	// with this replacement and be silently lost.
+	l.contextExtractorsMu.Lock()
+	defer l.contextExtractorsMu.Unlock()
+
 	if len(extractors) == 0 {
 		// Store an empty registry rather than a nil pointer:
 		// the cleared state stays a well-formed registry: Extract returns nil,
@@ -742,15 +755,27 @@ func (l *Logger) triggerHooks(ctx context.Context, hookCtx *HookContext) error {
 // Go has no recover for the "goroutine stack exceeds" fatal error,
 // so an unguarded logging hook — a natural audit-hook mistake — otherwise kills the process.
 //
-// Detection: every log entry on both API layers passes through exactly one funnel frame,
-// and that frame's function name contains "logCoreWithDepth" —
-// the hooks/no-hooks pipelines logCoreWithDepth/logCoreWithDepthHooks;
-// the branch happens in their callers, which carry no matching name (see logCoreWithDepth).
-// Both pipelines are far too large to inline.
-// A normal triggerHooks call therefore sees at most one such frame on the stack;
-// two or more mean a log entry was started from inside a hook.
-// OnRotate-style single-shot callbacks that log are unaffected:
-// their outer frame does not contain logCoreWithDepth.
+// Detection counts two frame classes, and two or more of either combined mean
+// a log entry was started from inside a hook:
+//
+//   - Funnel frames: every log entry on both API layers passes through exactly one funnel frame
+//     whose function name contains "logCoreWithDepth" —
+//     the hooks/no-hooks pipelines logCoreWithDepth/logCoreWithDepthHooks;
+//     the branch happens in their callers, which carry no matching name (see logCoreWithDepth).
+//     Both pipelines are far too large to inline.
+//     A normal triggerHooks call sees at most one such frame (the current entry's own funnel);
+//     a second one belongs to an outer entry being logged from inside a hook.
+//
+//   - Filter-hook frames: fireFilterHook sits between the pre-funnel filtering phase
+//     (processFields/applyMessageSecurity) and triggerHooks, so a HookOnFilter dispatch
+//     always carries that frame — BEFORE the current entry's funnel frame exists.
+//     An entry whose redaction fires HookOnFilter from inside a hook therefore stacks a
+//     second fireFilterHook with no second funnel to count, which an unguarded audit hook
+//     (logging a credential-shaped message) would otherwise recurse on without bound.
+//
+// OnRotate-style single-shot callbacks that log still dispatch (their event frame
+// carries no counted name at dispatch depth); entries such a hook logs are written
+// without hooks, per the one-extra-level contract.
 func reentrantHookCall() bool {
 	var pcs [24]uintptr
 	n := runtime.Callers(3, pcs[:]) // skip Callers, reentrantHookCall, triggerHooks
@@ -762,7 +787,8 @@ func reentrantHookCall() bool {
 			continue
 		}
 		name := fn.Name()
-		if strings.HasPrefix(name, prefix) && strings.Contains(name, "logCoreWithDepth") {
+		if strings.HasPrefix(name, prefix) &&
+			(strings.Contains(name, "logCoreWithDepth") || strings.Contains(name, "fireFilterHook")) {
 			depth++
 			if depth >= 2 {
 				return true
@@ -971,14 +997,21 @@ func (l *Logger) processFields(fields []Field) []Field {
 		// so ordering only affects which check short-circuits — never the outcome.
 		// Typed kinds: string → scan gate,
 		// numeric kinds and Duration → never complex,
-		// Time → also not complex; only Any-kind values consult IsComplexValue.
+		// Time → also not complex; only Any-kind values consult the filter-scan predicate.
+		// AnyValueNeedsFilterScan is deliberately broader than IsComplexValue —
+		// it answers "can this rendering carry scannable text", not "is this JSON-complex":
+		// a plain string boxed into an Any field renders verbatim like a string field,
+		// and error/Stringer renderings and pointer dereferences are text too.
+		// The historical IsComplexValue gate let all of those shapes skip the sweep entirely.
 		if field.Type == internal.FieldTypeString && hasPatterns {
 			needsFiltering = true
 			break
 		}
-		if field.Type == internal.FieldTypeAny && internal.IsComplexValue(field.AnyValue()) {
-			needsFiltering = true
-			break
+		if field.Type == internal.FieldTypeAny {
+			if internal.AnyValueNeedsFilterScan(field.AnyValue()) && hasPatterns {
+				needsFiltering = true
+				break
+			}
 		}
 		// Check if key is sensitive (requires redaction regardless of patterns)
 		if internal.IsSensitiveKey(field.Key) {
@@ -1061,7 +1094,7 @@ func (l *Logger) fireFilterHook(key string) {
 	if l.loadHooks() == nil {
 		return
 	}
-	hookCtx := &HookContext{Event: HookOnFilter}
+	hookCtx := &HookContext{Event: HookOnFilter, Timestamp: time.Now()}
 	if key != "" {
 		hookCtx.Metadata = map[string]any{"field": key}
 	}
@@ -1079,6 +1112,12 @@ func (l *Logger) applyMessageSecurity(message string) string {
 		filtered := secConfig.SensitiveFilter.Filter(message)
 		if filtered != message {
 			l.fireFilterHook("")
+			// Audit the message-level redaction for parity with the field path:
+			// sensitive data reaching the raw message is the more serious sighting,
+			// so it must not be the one redaction class missing from the audit trail.
+			if l.auditLogger != nil {
+				l.auditLogger.LogSensitiveDataRedaction("", "", "message-level redaction during processing")
+			}
 			message = filtered
 		}
 	}
@@ -1116,6 +1155,27 @@ func (l *Logger) applySizeLimitBuffer(buf *bytes.Buffer) {
 	}
 }
 
+// stderrNoticeInterval bounds how often field-validation notices reach stderr.
+// A warn-mode validation misfire on a hot path would otherwise write one stderr
+// line per log call; when stderr is a pipe (systemd, container runtime), a full
+// pipe blocks the writing goroutine — one notice per interval keeps the signal
+// without the flood.
+const stderrNoticeInterval = time.Second
+
+var lastValidationNotice atomic.Int64
+
+func reportValidationNotice(err error) {
+	now := time.Now().UnixNano()
+	last := lastValidationNotice.Load()
+	if now-last < int64(stderrNoticeInterval) {
+		return
+	}
+	if !lastValidationNotice.CompareAndSwap(last, now) {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "dd: field validation: %v (further notices suppressed for %v)\n", err, stderrNoticeInterval)
+}
+
 // validateFields validates field keys against the configured naming convention.
 // In warn mode, validation errors are logged as warnings.
 // In strict mode, validation errors are logged as errors.
@@ -1127,14 +1187,7 @@ func (l *Logger) validateFields(fields []Field) {
 
 	for _, field := range fields {
 		if err := fv.ValidateFieldKey(field.Key); err != nil {
-			switch fv.Mode {
-			case FieldValidationWarn:
-				// Log warning without affecting the log output
-				fmt.Fprintf(os.Stderr, "dd: field validation warning: %v\n", err)
-			case FieldValidationStrict:
-				// Log error without affecting the log output
-				fmt.Fprintf(os.Stderr, "dd: field validation error: %v\n", err)
-			}
+			reportValidationNotice(err)
 		}
 	}
 }
@@ -1196,7 +1249,23 @@ func (l *Logger) AddWriter(writer io.Writer) error {
 		return ErrLoggerClosed
 	}
 
-	// Wire FileWriter rotation callback to trigger HookOnRotate
+	l.writersMu.Lock()
+	defer l.writersMu.Unlock()
+
+	if err := addToWriterList(&l.writersPtr, writer, false); err != nil {
+		if errors.Is(err, errWriterListClosed) {
+			return ErrLoggerClosed
+		}
+		return err
+	}
+
+	// Wire FileWriter rotation callback to trigger HookOnRotate — AFTER the list
+	// add succeeded. Wiring first and rolling back on failure would let two
+	// loggers sharing one *FileWriter race: the failing rollback could clear the
+	// OTHER logger's already-installed callback (SetOnRotateCallback holds a
+	// single slot). The cost of wiring post-add is a rotation firing before the
+	// callback lands delivers no OnRotate hooks — identical to the pre-existing
+	// behavior for a writer already mid-rotation when it was added.
 	if fw, ok := writer.(*FileWriter); ok {
 		fw.SetOnRotateCallback(func(path string) {
 			if registry := l.loadHooks(); registry != nil {
@@ -1208,16 +1277,6 @@ func (l *Logger) AddWriter(writer io.Writer) error {
 				_ = registry.Trigger(context.Background(), HookOnRotate, hookCtx)
 			}
 		})
-	}
-
-	l.writersMu.Lock()
-	defer l.writersMu.Unlock()
-
-	if err := addToWriterList(&l.writersPtr, writer, false); err != nil {
-		if errors.Is(err, errWriterListClosed) {
-			return ErrLoggerClosed
-		}
-		return err
 	}
 	return nil
 }
@@ -1245,6 +1304,15 @@ func (l *Logger) RemoveWriter(writer io.Writer) error {
 			return ErrLoggerClosed
 		}
 		return err // ErrWriterNotFound
+	}
+
+	// Un-wire the rotation callback added by AddWriter: the closure captures
+	// this Logger, so leaving it installed on a removed *FileWriter would keep
+	// the whole logger (buffers, filter, registries) reachable through a writer
+	// the caller now owns again. HookOnRotate from a writer outside the logger's
+	// list has no observable meaning anyway.
+	if fw, ok := writer.(*FileWriter); ok {
+		fw.SetOnRotateCallback(nil)
 	}
 	return nil
 }
@@ -1402,20 +1470,10 @@ func (l *Logger) closeWritersLocked() error {
 
 	errs := make([]error, 0, len(*currentWriters))
 	for _, writer := range *currentWriters {
-		// Flush BEFORE closing: a writer that implements Flusher but not io.Closer —
-		// e.g. a bare *bufio.Writer registered via AddWriter —
-		// has no Close of its own to flush through,
-		// and its buffered data would otherwise be silently lost at teardown.
-		// Redundant (and harmless)
-		// for the built-in writers, whose Close already flushes.
-		if flusher, ok := writer.(Flusher); ok {
-			if err := safeFlush(flusher); err != nil {
-				errs = append(errs, fmt.Errorf("failed to flush writer: %w", err))
-			}
-		}
-
-		if err := closeWriter(writer); err != nil {
-			errs = append(errs, fmt.Errorf("failed to close writer: %w", err))
+		// flushAndCloseWriter implements the shared flush-before-close teardown
+		// discipline (see its doc comment).
+		if err := flushAndCloseWriter(writer); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
@@ -1460,10 +1518,12 @@ func (l *Logger) teardown(hookCtx context.Context) error {
 		_ = l.auditLogger.Close()
 	}
 
-	// Wait for in-flight security filter goroutines before closing writers.
-	// This prevents filter goroutines from attempting to use closed writers.
-	// Filter goroutines are bounded by defaultFilterTimeout (50ms),
-	// so waiting 200ms (4x) provides generous headroom.
+	// Best-effort wait for in-flight security filter goroutines before closing writers.
+	// The bound is generous for default-timeout (50ms) scans, but large inputs scale
+	// the filter timeout up (security.go scaledFilterTimeout) and a scan runs to
+	// completion once started (Go regexp is not interruptible), so on such workloads
+	// this warning can fire without resource consequence: filter goroutines only
+	// process strings and never touch writers.
 	if !l.WaitForFilterGoroutines(defaultFilterTimeout * 4) {
 		fmt.Fprintln(os.Stderr, "[dd] Warning: some filter goroutines did not complete during close")
 	}
@@ -1509,9 +1569,11 @@ func (l *Logger) Shutdown(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
-	// Fail fast on an already-expired context BEFORE marking the logger closed. After the CAS below,
-	// a canceled context aborts writer teardown with the logger permanently unusable and its writers unclosed.
-	// Returning here leaves the logger open, so the caller can retry with a fresh context.
+	// Fail fast on an already-expired context BEFORE marking the logger closed:
+	// returning here leaves the logger open, so shutdown can be retried with a
+	// fresh context (or Close). Past the CAS the logger is marked closed for good —
+	// writer teardown itself is unconditional and cannot be aborted by ctx
+	// (see closeWritersLocked).
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1951,20 +2013,29 @@ func (l *Logger) logFilteredHooks(level LogLevel, msg string, fields []Field, ca
 
 // logFilteredPrefiltered is logFiltered for fields that were already security-filtered —
 // LoggerEntry preset fields filtered once at WithFields time (see newLoggerEntry).
-// It skips processFields and the hook copy of original fields:
-// the fast path is only taken when no hooks are registered,
+// The no-hooks fast path skips processFields and the hook copy of original fields:
+// it is only taken when no hooks are registered,
 // and the security configuration is unchanged since the pre-filter,
 // so the skipped steps have no observable effect.
+// The hooks branch is a rare-window backstop that re-runs both (see below).
 func (l *Logger) logFilteredPrefiltered(level LogLevel, msg string, fields []Field, caller string, extraDepth int) {
 	if l.loadHooks() != nil {
-		// Unreachable from the LoggerEntry fast path (which requires no hooks),
-		// kept as a correctness backstop for direct callers.
-		fieldsCopy := make([]Field, len(fields))
-		copy(fieldsCopy, fields)
+		// Reachable only in the AddHook window between the entry dispatcher's
+		// preset-fields-prefiltered check and this call (plus direct callers).
+		// Aligned with logFilteredHooks: hooks get the original-fields copy, and
+		// the fields — filtered once at WithFields time under the then-current
+		// security config — are re-run through processFields so a pattern set
+		// installed inside that window still applies to this entry.
+		originalFields := make([]Field, len(fields))
+		copy(originalFields, fields)
+		processedFields := l.processFields(fields)
+		fieldsForHooks := make([]Field, len(processedFields))
+		copy(fieldsForHooks, processedFields)
 		l.logCoreWithDepthHooks(level, logEntry{
-			msg:    l.applyMessageSecurity(msg),
-			caller: caller,
-			fields: fieldsCopy,
+			msg:            l.applyMessageSecurity(msg),
+			caller:         caller,
+			fields:         fieldsForHooks,
+			originalFields: originalFields,
 		}, extraDepth)
 		return
 	}
@@ -1976,7 +2047,9 @@ func (l *Logger) logFilteredPrefiltered(level LogLevel, msg string, fields []Fie
 	}, extraDepth)
 }
 
-// Log logs a message at the specified level
+// Log logs a message at the specified level.
+// A level outside [LevelDebug, LevelFatal] drops the entry silently (unlike
+// SetLevel, which validates) — compute levels defensively or clamp before calling.
 func (l *Logger) Log(level LogLevel, args ...any) { l.logDispatch(level, args...) }
 
 // Logf logs a formatted message at the specified level

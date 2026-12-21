@@ -161,7 +161,9 @@ const (
 
 const (
 	// debugVisualizationDepth is the caller depth for debug visualization functions.
-	// Value of 2 means: 0 = current function, 1 = caller, 2 = caller's caller.
+	// Units follow GetCaller, not raw runtime frames: N = the Nth frame ABOVE
+	// GetCaller itself (1 = GetCaller's direct caller). With 2, the reported
+	// caller is the visualization helper's caller — i.e. user code.
 	debugVisualizationDepth = 2
 )
 

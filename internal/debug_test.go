@@ -2,7 +2,7 @@ package internal
 
 import (
 	"bytes"
-	"strings"
+	"math"
 	"testing"
 )
 
@@ -111,225 +111,105 @@ func TestFormatSimpleValue(t *testing.T) {
 	}
 }
 
-func TestFormatJSONDataEmpty(t *testing.T) {
-	result := FormatJSONData()
-	if result != "{}" {
-		t.Errorf("FormatJSONData() = %q, want '{}'", result)
-	}
-}
-
-func TestFormatJSONDataSingleArg(t *testing.T) {
+// TestFormatJSONDataArity pins FormatJSONData's arity behavior with exact
+// output: zero args yield "{}", one value encodes as a bare JSON value,
+// paired args become an object, an odd trailing key is kept with a null
+// value, and an unencodable value falls back to "{}".
+func TestFormatJSONDataArity(t *testing.T) {
 	tests := []struct {
-		name     string
-		input    any
-		contains string
+		name string
+		data []any
+		want string
 	}{
-		{"string", "hello", `"hello"`},
-		{"int", 42, `42`},
-		{"bool", true, `true`},
-		{"slice", []int{1, 2, 3}, `[`},
-		{"map", map[string]int{"a": 1}, `"a"`},
+		{"zero args", nil, "{}"},
+		{"single string", []any{"hello"}, `"hello"`},
+		{"single int", []any{42}, `42`},
+		{"single bool", []any{true}, `true`},
+		{"single slice", []any{[]int{1, 2, 3}}, `[1,2,3]`},
+		{"single map", []any{map[string]int{"a": 1}}, `{"a":1}`},
+		{"nested structure", []any{map[string]any{
+			"nested": map[string]any{"array": []int{1, 2, 3}, "string": "value"},
+		}}, `{"nested":{"array":[1,2,3],"string":"value"}}`},
+		{"even pairs", []any{"key1", "value1", "key2", 42}, `{"key1":"value1","key2":42}`},
+		{"odd trailing key kept with null", []any{"key1", "value1", "key2"}, `{"key1":"value1","key2":null}`},
+		{"unencodable single value falls back to empty object", []any{math.NaN()}, "{}"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := FormatJSONData(tt.input)
-			if !strings.Contains(result, tt.contains) {
-				t.Errorf("FormatJSONData(%T) = %q, should contain %q", tt.input, result, tt.contains)
+			if got := FormatJSONData(tt.data...); got != tt.want {
+				t.Errorf("FormatJSONData arity %q = %q, want %q", tt.name, got, tt.want)
 			}
 		})
 	}
 }
 
-func TestFormatJSONDataMultipleArgs(t *testing.T) {
-	// Test key-value pairs
-	result := FormatJSONData("key1", "value1", "key2", 42)
+// debugWriteCall adapts the three debug writers to one call signature for the
+// TestDebugOutput table; OutputTextData ignores the caller argument.
+type debugWriteCall func(w *bytes.Buffer, caller string, data ...any)
 
-	if !strings.Contains(result, `"key1"`) {
-		t.Error("Should contain key1")
-	}
-	if !strings.Contains(result, `"value1"`) {
-		t.Error("Should contain value1")
-	}
-	if !strings.Contains(result, `"key2"`) {
-		t.Error("Should contain key2")
-	}
+func writeTextData(w *bytes.Buffer, _ string, data ...any)  { OutputTextData(w, data...) }
+func writeJSON(w *bytes.Buffer, caller string, data ...any) { OutputJSON(w, caller, data...) }
+func writeText(w *bytes.Buffer, caller string, data ...any) { OutputText(w, caller, data...) }
 
-	// Test odd number of args (missing value)
-	result = FormatJSONData("key1", "value1", "key2")
-	if !strings.Contains(result, `"key2"`) {
-		t.Error("Should contain key2 even with missing value")
-	}
-}
+// TestDebugOutput merges the three debug-writer suites into one exact-output
+// table over the caller axis (set vs empty) and data arity (empty, single,
+// multi, complex). The old check-closures only asserted substrings; the exact
+// bytes here keep the shared item writer and the JSON paths from drifting.
+func TestDebugOutput(t *testing.T) {
+	complexData := map[string]int{"a": 1}
+	prettyComplex := "{\n  \"a\": 1\n}" // indented JSON, trailing newline stripped
 
-func TestOutputTextData(t *testing.T) {
-	tests := []struct {
-		name  string
-		data  []any
-		check func(string) bool
-	}{
-		{
-			name:  "empty",
-			data:  []any{},
-			check: func(s string) bool { return s == "\n" },
-		},
-		{
-			name:  "simple string",
-			data:  []any{"hello"},
-			check: func(s string) bool { return strings.Contains(s, "hello") },
-		},
-		{
-			name:  "simple int",
-			data:  []any{42},
-			check: func(s string) bool { return strings.Contains(s, "42") },
-		},
-		{
-			name: "multiple simple",
-			data: []any{"hello", 42, true},
-			check: func(s string) bool {
-				return strings.Contains(s, "hello") &&
-					strings.Contains(s, "42") &&
-					strings.Contains(s, "true")
-			},
-		},
-		{
-			name:  "complex type",
-			data:  []any{map[string]int{"a": 1}},
-			check: func(s string) bool { return strings.Contains(s, "{") },
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			OutputTextData(&buf, tt.data...)
-			result := buf.String()
-			if !tt.check(result) {
-				t.Errorf("OutputTextData check failed, got: %q", result)
-			}
-		})
-	}
-}
-
-func TestOutputJSON(t *testing.T) {
 	tests := []struct {
 		name   string
+		write  debugWriteCall
 		caller string
 		data   []any
-		check  func(string) bool
+		want   string
 	}{
-		{
-			name:   "empty data",
-			caller: "test.go:10",
-			data:   []any{},
-			check: func(s string) bool {
-				return strings.Contains(s, "test.go:10") &&
-					strings.Contains(s, "{}")
-			},
-		},
-		{
-			name:   "single arg",
-			caller: "test.go:20",
-			data:   []any{"key", "value"},
-			check: func(s string) bool {
-				return strings.Contains(s, "test.go:20") &&
-					strings.Contains(s, `"key"`)
-			},
-		},
+		// OutputTextData: no caller prefix, items space-separated.
+		{"text data empty", writeTextData, "", nil, "\n"},
+		{"text data single string", writeTextData, "", []any{"hello"}, "hello\n"},
+		{"text data single int", writeTextData, "", []any{42}, "42\n"},
+		{"text data multiple simple", writeTextData, "", []any{"hello", 42, true}, "hello 42 true\n"},
+		{"text data complex pretty json", writeTextData, "", []any{complexData}, prettyComplex + "\n"},
+
+		// OutputJSON: caller prefix + compact FormatJSONData output.
+		{"json empty with caller", writeJSON, "dbg.go:10", nil, "dbg.go:10 {}\n"},
+		{"json empty without caller", writeJSON, "", nil, " {}\n"},
+		{"json single value", writeJSON, "dbg.go:20", []any{"hello"}, "dbg.go:20 \"hello\"\n"},
+		{"json pair", writeJSON, "dbg.go:21", []any{"key", "value"}, `dbg.go:21 {"key":"value"}` + "\n"},
+		{"json odd trailing key kept as null", writeJSON, "dbg.go:22", []any{"key1", "value1", "key2"}, `dbg.go:22 {"key1":"value1","key2":null}` + "\n"},
+		{"json complex compact", writeJSON, "dbg.go:23", []any{complexData}, `dbg.go:23 {"a":1}` + "\n"},
+
+		// OutputText: caller prefix + writeTextItems with one leading space.
+		{"text empty with caller", writeText, "dbg.go:30", nil, "dbg.go:30\n"},
+		{"text empty without caller", writeText, "", nil, "\n"},
+		{"text multiple simple", writeText, "dbg.go:31", []any{"hello", 42}, "dbg.go:31 hello 42\n"},
+		{"text without caller keeps leading space", writeText, "", []any{"hello", 42}, " hello 42\n"},
+		{"text complex pretty json", writeText, "dbg.go:32", []any{complexData}, "dbg.go:32 " + prettyComplex + "\n"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			OutputJSON(&buf, tt.caller, tt.data...)
-			result := buf.String()
-			if !tt.check(result) {
-				t.Errorf("OutputJSON check failed, got: %q", result)
+			tt.write(&buf, tt.caller, tt.data...)
+			if got := buf.String(); got != tt.want {
+				t.Errorf("debug output = %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestOutputText(t *testing.T) {
-	tests := []struct {
-		name   string
-		caller string
-		data   []any
-		check  func(string) bool
-	}{
-		{
-			name:   "empty data",
-			caller: "test.go:10",
-			data:   []any{},
-			check: func(s string) bool {
-				return strings.Contains(s, "test.go:10")
-			},
-		},
-		{
-			name:   "simple data",
-			caller: "test.go:20",
-			data:   []any{"hello", 42},
-			check: func(s string) bool {
-				return strings.Contains(s, "test.go:20") &&
-					strings.Contains(s, "hello") &&
-					strings.Contains(s, "42")
-			},
-		},
-		{
-			name:   "complex data",
-			caller: "test.go:30",
-			data:   []any{map[string]int{"a": 1}},
-			check: func(s string) bool {
-				return strings.Contains(s, "test.go:30") &&
-					strings.Contains(s, `"a": 1`)
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			OutputText(&buf, tt.caller, tt.data...)
-			result := buf.String()
-			if !tt.check(result) {
-				t.Errorf("OutputText check failed, got: %q", result)
-			}
-		})
-	}
-}
-
-func TestMaxDebugBufferSize(t *testing.T) {
-	if MaxDebugBufferSize != 64*1024 {
-		t.Errorf("MaxDebugBufferSize = %d, want %d", MaxDebugBufferSize, 64*1024)
-	}
-}
-
-func TestFormatJSONDataWithEncoder(t *testing.T) {
-	// Test complex nested structure
-	data := map[string]any{
-		"nested": map[string]any{
-			"array":  []int{1, 2, 3},
-			"string": "value",
-		},
-	}
-
-	result := FormatJSONData(data)
-	if !strings.Contains(result, "nested") {
-		t.Error("Should contain nested key")
-	}
-	if !strings.Contains(result, "array") {
-		t.Error("Should contain array key")
-	}
-}
-
+// TestOutputTextDataEncodingError pins the per-item encoding fallback bytes:
+// a complex item ConvertValue cannot make encodable (NaN inside a slice makes
+// the JSON encode fail) degrades to the exact "[i] value" rendering from
+// debug.go instead of failing the whole call.
 func TestOutputTextDataEncodingError(t *testing.T) {
-	// Test with a type that might cause encoding issues
 	var buf bytes.Buffer
-	// Channel cannot be JSON encoded normally
-	OutputTextData(&buf, make(chan int))
-	// Should not panic and produce some output
-	if buf.Len() == 0 {
-		t.Error("Should produce output even for unencodable types")
+	OutputTextData(&buf, []any{math.NaN()})
+	if got, want := buf.String(), "[0] [NaN]\n"; got != want {
+		t.Errorf("OutputTextData(unencodable item) = %q, want %q", got, want)
 	}
 }
 

@@ -149,6 +149,8 @@ func mergeFieldSlicesLarge(existingFields, newFields []Field) []Field {
 }
 
 // WithFields returns a new LoggerEntry with additional fields; new fields override existing ones.
+// The merged set is capped at 1000 fields — an over-cap preset set is
+// silently truncated at the merge, so keep per-entry field bags within the cap.
 //
 // Example:
 //

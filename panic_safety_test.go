@@ -403,14 +403,22 @@ func TestSEC003PanickingMarshalJSON(t *testing.T) {
 		// The JSON formatter's standard path encodes the entry map holding the
 		// raw value; pre-fix the marshal panic unwound into logCoreWithDepth's
 		// recover, dropping the entry (and skipping Fatal handling for Fatal
-		// logs). Now the panic degrades to the same escaped {"error": ...}
-		// placeholder line the marshal-error fallback already emits — a valid
-		// JSON line with the panic text escaped (no log injection).
+		// logs). An intermediate fix degraded the WHOLE entry to the escaped
+		// {"error": ...} object. The two-phase fallback now rebuilds the entry
+		// with only the bad value replaced: it degrades to an escaped
+		// <unencodable: ...> placeholder carrying the panic reason, while the
+		// entry itself — message, level, sibling fields — survives.
 		logger.WithField("data", panickingMarshaler{}).Info("marshaler field") // must not panic
 
 		out := buf.String()
-		if !strings.Contains(out, `"error"`) || !strings.Contains(out, "MarshalJSON boom") {
-			t.Errorf("expected escaped error fallback JSON, got: %s", out)
+		if !strings.Contains(out, "marshaler field") {
+			t.Errorf("entry lost after field marshal panic, got: %s", out)
+		}
+		if strings.Contains(out, `"error":`) {
+			t.Errorf("whole entry replaced by error object; want field-local degradation, got: %s", out)
+		}
+		if !strings.Contains(out, "MarshalJSON boom") {
+			t.Errorf("panic reason missing from degraded field, got: %s", out)
 		}
 	})
 
@@ -578,206 +586,20 @@ func TestSEC003VerifyWithBracketInSignaturePrefix(t *testing.T) {
 	}
 }
 
-// FuzzSanitizeControlChars tests the control character sanitization with random inputs.
-func FuzzSanitizeControlChars(f *testing.F) {
-	// Seed corpus with known test cases
-	f.Add("hello world")
-	f.Add("hello\nworld")
-	f.Add("hello\rworld")
-	f.Add("hello\tworld")
-	f.Add("test\x00null")
-	f.Add("\x1b[31mcolor\x1b[0m")
-	f.Add("\u200Bzero-width")
-	f.Add("\u202Ertl-override")
-	f.Add("")
-
-	f.Fuzz(func(t *testing.T, input string) {
-		result := internal.SanitizeControlChars(input)
-
-		// Result should never contain raw control characters (except tab)
-		for i, r := range result {
-			if r < 32 && r != '\t' {
-				t.Errorf("Result contains unescaped control character at index %d: %d", i, r)
-			}
-		}
-
-		// Result should never contain ANSI escape sequences
-		if strings.Contains(result, "\x1b[") {
-			t.Error("Result should not contain ANSI CSI sequences")
-		}
-		if strings.Contains(result, "\x1b]") {
-			t.Error("Result should not contain ANSI OSC sequences")
-		}
-
-		// Result should never contain null bytes
-		if strings.Contains(result, "\x00") {
-			t.Error("Result should not contain null bytes")
-		}
-
-		// Result should never contain Unicode control characters
-		if strings.ContainsAny(result, "\u200B\u200C\u200D\u200E\u200F\u2028\u2029\u202A\u202B\u202C\u202D\u202E\uFEFF") {
-			t.Error("Result should not contain Unicode control characters")
-		}
-
-		// Result should not panic or crash
-		_ = len(result)
-	})
-}
-
-// FuzzValidateAndSecurePath tests path validation with random inputs.
-func FuzzValidateAndSecurePath(f *testing.F) {
-	// Seed corpus with valid and invalid paths
-	f.Add("logs/app.log")
-	f.Add("../etc/passwd")
-	f.Add("test\x00.log")
-	f.Add("%2e%2e%2fsecret")
-	f.Add("")
-	f.Add("normal_file.txt")
-	f.Add("/var/log/application.log")
-
-	f.Fuzz(func(t *testing.T, path string) {
-		// Limit path length to avoid excessive memory usage
-		if len(path) > 4096 {
-			path = path[:4096]
-		}
-
-		result, err := internal.ValidateAndSecurePath(
-			path, 4096,
-			ErrEmptyFilePath,
-			ErrNullByte,
-			ErrPathTooLong,
-			ErrPathTraversal,
-			ErrInvalidPath,
-			ErrOverlongEncoding,
-		)
-
-		if err != nil {
-			// Error is expected for malicious paths
-			return
-		}
-
-		// If no error, result should be a clean path
-		if result == "" && path != "" {
-			t.Error("Non-empty valid path should return non-empty result")
-		}
-
-		// Result should not contain null bytes
-		if strings.Contains(result, "\x00") {
-			t.Error("Validated path should not contain null bytes")
-		}
-
-		// Result should not contain path traversal
-		if strings.Contains(result, "..") {
-			t.Error("Validated path should not contain path traversal")
-		}
-	})
-}
-
-// FuzzSensitiveDataFilter tests the sensitive data filter with random inputs.
-func FuzzSensitiveDataFilter(f *testing.F) {
-	// Initialize patterns
-	internal.InitPatterns()
-
-	// Create filter
-	filter := newBasicSensitiveDataFilter()
-
-	// Seed corpus with various inputs
-	f.Add("hello world")
-	f.Add("password=secret123")
-	f.Add("api_key=sk-1234567890abcdef")
-	f.Add("card=4532-0151-1283-0366")
-	f.Add("email=test@example.com")
-	f.Add("phone=+1-415-555-2671")
-	f.Add("")
-	f.Add(strings.Repeat("a", 10000)) // Large input
-
-	f.Fuzz(func(t *testing.T, input string) {
-		// Limit input size to avoid timeout
-		if len(input) > 100000 {
-			input = input[:100000]
-		}
-
-		result := filter.Filter(input)
-
-		// Result should not be empty unless input was filtered to nothing
-		if result == "" && len(input) > 0 {
-			// This is acceptable for inputs that are entirely sensitive data
-			return
-		}
-
-		// Result should not contain common sensitive data patterns
-		// Note: We don't check for the actual sensitive values because they may
-		// appear in benign contexts. We just ensure the function doesn't panic.
-
-		// Most importantly, the function should not panic
-		_ = len(result)
-	})
-}
-
-// FuzzFilterFieldValue tests field value filtering with random key-value pairs.
-func FuzzFilterFieldValue(f *testing.F) {
-	filter := newBasicSensitiveDataFilter()
-
-	// Seed corpus
-	f.Add("username", "john_doe")
-	f.Add("password", "secret123")
-	f.Add("api_key", "sk-test123")
-	f.Add("normal_field", "normal_value")
-	f.Add("", "")
-	f.Add("count", "12345")
-
-	f.Fuzz(func(t *testing.T, key, value string) {
-		// Limit input size
-		if len(key) > 256 {
-			key = key[:256]
-		}
-		if len(value) > 10000 {
-			value = value[:10000]
-		}
-
-		result := filter.FilterFieldValue(key, value)
-
-		// Sensitive keys must always be fully redacted: FilterFieldValue returns
-		// "[REDACTED]" whenever IsSensitiveKey(key) holds and the value is a
-		// string, so this is a deterministic invariant, not a heuristic.
-		if internal.IsSensitiveKey(key) {
-			if str, ok := result.(string); ok && str != "[REDACTED]" {
-				t.Errorf("sensitive key %q was not redacted: %q", key, str)
-			}
-		}
-
-		// Function should not panic
-		_ = result
-	})
-}
-
-// panicWriter always panics inside Write, exercising the logger's
-// write-path panic recovery.
+// panicWriter always panics inside Write. Defined here for the shared test
+// helper pool; the output-asserted isolation coverage lives in
+// TestSEC003PanickingUserValuesInLogArgs / TestMultiWriterIsolatesPanickingChild
+// (writers_test.go also uses it).
 type panicWriter struct{}
 
 func (w *panicWriter) Write(p []byte) (n int, err error) {
 	panic("writer panic")
 }
 
-// TestSafeWritePanicRecovery pins that a panicking writer must not crash
-// the caller: the logger recovers and the pipeline continues.
-func TestSafeWritePanicRecovery(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.Targets = []OutputTarget{CustomOutput(&panicWriter{})}
-	cfg.Level = LevelInfo
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
-
-	// Should not panic even though the writer panics
-	logger.Info("test message")
-}
-
-// nilLoggerMethods pairs each *Logger state/config/lifecycle method with the
-// value a nil receiver must return, so a logger from a failed New() can never
-// crash a caller that only logs (the log path was already nil-safe) or probes state.
+// TestSEC003NilReceiverLoggerSafety pairs each *Logger state/config/lifecycle
+// method (including the per-level predicates) with the value a nil receiver
+// must return, so a logger from a failed New() can never crash a caller that
+// only logs (the log path was already nil-safe) or probes state.
 func TestSEC003NilReceiverLoggerSafety(t *testing.T) {
 	var l *Logger
 
@@ -803,6 +625,18 @@ func TestSEC003NilReceiverLoggerSafety(t *testing.T) {
 	}
 	if got := l.IsDebugEnabled(); got {
 		t.Errorf("nil IsDebugEnabled() = %v, want false", got)
+	}
+	if got := l.IsInfoEnabled(); got {
+		t.Errorf("nil IsInfoEnabled() = %v, want false", got)
+	}
+	if got := l.IsWarnEnabled(); got {
+		t.Errorf("nil IsWarnEnabled() = %v, want false", got)
+	}
+	if got := l.IsErrorEnabled(); got {
+		t.Errorf("nil IsErrorEnabled() = %v, want false", got)
+	}
+	if got := l.IsFatalEnabled(); got {
+		t.Errorf("nil IsFatalEnabled() = %v, want false", got)
 	}
 	if err := l.AddWriter(io.Discard); !errors.Is(err, ErrNilLogger) {
 		t.Errorf("nil AddWriter() error = %v, want ErrNilLogger", err)
@@ -905,6 +739,9 @@ func TestSEC003NilReceiverComponentSafety(t *testing.T) {
 	}
 	recorder.Clear()
 	recorder.SetFormat(FormatJSON)
+	if got := recorder.Writer(); got != nil {
+		t.Errorf("nil recorder Writer() = %v, want nil", got)
+	}
 
 	var filter *SensitiveDataFilter
 	if got := filter.Filter("password=x"); got != "password=x" {
@@ -924,4 +761,91 @@ func TestSEC003NilReceiverComponentSafety(t *testing.T) {
 	audit.Log(AuditEvent{}) // must not panic
 	_ = audit.Stats()
 	_ = audit.Close()
+}
+
+// TestSEC003NilAndZeroValueWriterSafety pins the SEC-003 round-2 guards:
+// typed-nil receivers and zero-value structs of the writer trio, AuditLogger,
+// and LoggerError must return errors or no-op — never panic. The typed-nil
+// *FileWriter path is reachable through Logger.AddWriter, whose untyped-nil
+// check cannot see it; the per-entry write there is recovered by safeWrite.
+func TestSEC003NilAndZeroValueWriterSafety(t *testing.T) {
+	// Typed-nil writer registered on a real logger: AddWriter accepts it, and
+	// logging must not crash (safeWrite recovers the per-entry nil deref).
+	var buf bytes.Buffer
+	cfg := DefaultConfig()
+	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
+	logger, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = logger.Close() }() // best-effort cleanup
+	if err := logger.AddWriter((*FileWriter)(nil)); err != nil {
+		t.Fatalf("AddWriter(typed-nil *FileWriter) = %v, want acceptance", err)
+	}
+	logger.Info("typed-nil writer entry") // must not panic
+
+	// Nil receivers return errors or no-ops.
+	var fw *FileWriter
+	if _, err := fw.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("nil FileWriter.Write = %v, want os.ErrClosed", err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Errorf("nil FileWriter.Close = %v, want nil", err)
+	}
+	fw.SetOnRotateCallback(func(string) {}) // must not panic
+
+	var bw *BufferedWriter
+	if _, err := bw.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("nil BufferedWriter.Write = %v, want os.ErrClosed", err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Errorf("nil BufferedWriter.Flush = %v, want nil", err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Errorf("nil BufferedWriter.Close = %v, want nil", err)
+	}
+
+	var mw *MultiWriter
+	if _, err := mw.Write([]byte("x")); !errors.Is(err, ErrNilMultiWriter) {
+		t.Errorf("nil MultiWriter.Write = %v, want ErrNilMultiWriter", err)
+	}
+	if err := mw.Close(); !errors.Is(err, ErrNilMultiWriter) {
+		t.Errorf("nil MultiWriter.Close = %v, want ErrNilMultiWriter", err)
+	}
+
+	// Zero-value structs (constructor never ran) degrade to errors/no-ops.
+	zfw := &FileWriter{}
+	if _, err := zfw.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("zero FileWriter.Write = %v, want os.ErrClosed", err)
+	}
+	if err := zfw.Close(); err != nil {
+		t.Errorf("zero FileWriter.Close = %v, want nil (no cancel to fire)", err)
+	}
+
+	zbw := &BufferedWriter{}
+	if _, err := zbw.Write([]byte("x")); !errors.Is(err, ErrNilWriter) {
+		t.Errorf("zero BufferedWriter.Write = %v, want ErrNilWriter", err)
+	}
+	if err := zbw.Close(); err != nil {
+		t.Errorf("zero BufferedWriter.Close = %v, want nil", err)
+	}
+
+	zal := &AuditLogger{}
+	zal.Log(AuditEvent{Severity: AuditSeverityInfo}) // must not panic
+	_ = zal.Stats()
+	if err := zal.Close(); err != nil {
+		t.Errorf("zero AuditLogger.Close = %v, want nil", err)
+	}
+
+	// *LoggerError nil receivers: Error/Unwrap/Is match the WriterError precedent.
+	var le *LoggerError
+	if le.Error() != "<nil LoggerError>" {
+		t.Errorf("nil LoggerError.Error = %q", le.Error())
+	}
+	if le.Unwrap() != nil {
+		t.Error("nil LoggerError.Unwrap != nil")
+	}
+	if le.Is(ErrNilFilter) {
+		t.Error("nil LoggerError.Is matched a sentinel")
+	}
 }

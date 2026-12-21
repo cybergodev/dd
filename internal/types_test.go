@@ -1,11 +1,73 @@
 package internal
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+// ============================================================================
+// SHARED TEST STUBS
+// ============================================================================
+//
+// Test-local stand-ins used across the package's test files. Keeping them in
+// one block prevents test files from depending on each other's declarations.
+
+// errorStub is a string carrying an Error method.
+type errorStub string
+
+func (e errorStub) Error() string { return string(e) }
+
+// stringerStub is a string carrying a String method.
+type stringerStub string
+
+func (s stringerStub) String() string { return string(s) }
+
+// panickingError's Error method always panics — a stand-in for third-party
+// error types whose formatting code may be broken.
+type panickingError struct{}
+
+func (panickingError) Error() string { panic("Error method exploded") }
+
+// panickingStringer's String method always panics.
+type panickingStringer struct{}
+
+func (panickingStringer) String() string { panic("String method exploded") }
+
+// stringerSlice is a slice with a String() method: IsComplexValue must treat
+// it as simple despite the slice kind.
+type stringerSlice []int
+
+func (s stringerSlice) String() string { return fmt.Sprint(len(s), " items") }
+
+// TestSafeErrorString verifies SEC-003 panic containment: a panicking Error
+// method surfaces as an fmt-style placeholder instead of escaping to the
+// caller, while healthy errors pass through unchanged.
+func TestSafeErrorString(t *testing.T) {
+	if got, want := SafeErrorString(errors.New("boom")), "boom"; got != want {
+		t.Errorf("SafeErrorString(healthy) = %q, want %q", got, want)
+	}
+
+	got := SafeErrorString(panickingError{})
+	if !strings.Contains(got, "PANIC=Error method") {
+		t.Errorf("SafeErrorString(panicking) = %q, want placeholder containing %q", got, "PANIC=Error method")
+	}
+}
+
+// TestSafeStringerString is the Stringer counterpart of TestSafeErrorString.
+func TestSafeStringerString(t *testing.T) {
+	if got, want := SafeStringerString(stringerStub("fine")), "fine"; got != want {
+		t.Errorf("SafeStringerString(healthy) = %q, want %q", got, want)
+	}
+
+	got := SafeStringerString(panickingStringer{})
+	if !strings.Contains(got, "PANIC=String method") {
+		t.Errorf("SafeStringerString(panicking) = %q, want placeholder containing %q", got, "PANIC=String method")
+	}
+}
 
 func TestLogFormatString(t *testing.T) {
 	tests := []struct {
@@ -257,22 +319,6 @@ func TestConvertValue(t *testing.T) {
 			check: func(v any) bool { return v == true },
 		},
 		{
-			name:  "slice",
-			input: []int{1, 2, 3},
-			check: func(v any) bool {
-				arr, ok := v.([]any)
-				return ok && len(arr) == 3
-			},
-		},
-		{
-			name:  "map",
-			input: map[string]int{"a": 1, "b": 2},
-			check: func(v any) bool {
-				m, ok := v.(map[string]any)
-				return ok && len(m) == 2
-			},
-		},
-		{
 			name:  "time.Time",
 			input: time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
 			check: func(v any) bool {
@@ -326,7 +372,14 @@ func TestConvertValue(t *testing.T) {
 	}
 }
 
+// TestConvertValueMaxDepth pins the recursion guard on a structure deeper
+// than MaxConvertDepth (the constant itself is pinned to its documented 100
+// so the test's +10 overshoot stays meaningful).
 func TestConvertValueMaxDepth(t *testing.T) {
+	if MaxConvertDepth != 100 {
+		t.Fatalf("MaxConvertDepth = %d, want 100 (the deep fixture below overshoots by 10)", MaxConvertDepth)
+	}
+
 	// Create deeply nested structure
 	type Node struct {
 		Children []Node
@@ -419,105 +472,222 @@ func TestConvertValueStructWithJSONTags(t *testing.T) {
 	}
 }
 
-func TestConvertSliceWithDepth(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    any
-		expected int
-	}{
-		{"empty slice", []int{}, 0},
-		{"slice of ints", []int{1, 2, 3}, 3},
-		{"slice of strings", []string{"a", "b"}, 2},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ConvertValue(tt.input)
-			arr, ok := result.([]any)
-			if !ok {
-				t.Fatalf("Expected []any, got %T", result)
-			}
-			if len(arr) != tt.expected {
-				t.Errorf("Expected length %d, got %d", tt.expected, len(arr))
-			}
-		})
-	}
-}
-
-func TestConvertMapWithDepth(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    any
-		expected int
-	}{
-		{"nil map", (*map[string]int)(nil), 0}, // Will be converted to nil
-		{"empty map", map[string]int{}, 0},
-		{"map with values", map[string]int{"a": 1, "b": 2}, 2},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ConvertValue(tt.input)
-			if result == nil {
-				if tt.name != "nil map" {
-					t.Errorf("Expected non-nil result for %s", tt.name)
-				}
-				return
-			}
-			m, ok := result.(map[string]any)
-			if !ok {
-				t.Fatalf("Expected map[string]any, got %T", result)
-			}
-			if len(m) != tt.expected {
-				t.Errorf("Expected length %d, got %d", tt.expected, len(m))
-			}
-		})
-	}
-}
-
-func TestConvertStructWithDepth(t *testing.T) {
+// TestConvertContainers merges the slice/map/struct conversion coverage into
+// one matrix over container kind x shape: empty, populated, nested, and
+// json-tagged struct fields. Absorbs the former TestConvertSliceWithDepth,
+// TestConvertMapWithDepth, and TestConvertStructWithDepth.
+func TestConvertContainers(t *testing.T) {
 	type Nested struct {
 		Value int
 	}
-
 	type Outer struct {
 		Name   string
 		Nested Nested
 	}
-
-	input := Outer{
-		Name:   "test",
-		Nested: Nested{Value: 42},
+	type Tagged struct {
+		Name  string `json:"name"`
+		Value int    `json:"value"`
+		NoTag string
 	}
 
-	result := ConvertValue(input)
-	m, ok := result.(map[string]any)
-	if !ok {
-		t.Fatalf("Expected map[string]any, got %T", result)
+	tests := []struct {
+		name   string
+		input  any
+		verify func(t *testing.T, got any)
+	}{
+		{"empty slice", []int{}, func(t *testing.T, got any) {
+			arr, ok := got.([]any)
+			if !ok {
+				t.Fatalf("= %T, want []any", got)
+			}
+			if len(arr) != 0 {
+				t.Errorf("len = %d, want 0", len(arr))
+			}
+		}},
+		{"populated slice of ints", []int{1, 2, 3}, func(t *testing.T, got any) {
+			arr, ok := got.([]any)
+			if !ok {
+				t.Fatalf("= %T, want []any", got)
+			}
+			if len(arr) != 3 {
+				t.Fatalf("len = %d, want 3", len(arr))
+			}
+			if arr[0] != 1 || arr[2] != 3 {
+				t.Errorf("elements = %v, want [1 .. 3]", arr)
+			}
+		}},
+		{"populated slice of strings", []string{"a", "b"}, func(t *testing.T, got any) {
+			arr, ok := got.([]any)
+			if !ok {
+				t.Fatalf("= %T, want []any", got)
+			}
+			if len(arr) != 2 || arr[0] != "a" {
+				t.Errorf("= %v, want [a b]", arr)
+			}
+		}},
+		{"nested slice", [][]int{{1}, {2, 3}}, func(t *testing.T, got any) {
+			arr, ok := got.([]any)
+			if !ok {
+				t.Fatalf("= %T, want []any", got)
+			}
+			if len(arr) != 2 {
+				t.Fatalf("len = %d, want 2", len(arr))
+			}
+			inner, ok := arr[1].([]any)
+			if !ok {
+				t.Fatalf("inner = %T, want []any", arr[1])
+			}
+			if len(inner) != 2 || inner[1] != 3 {
+				t.Errorf("inner = %v, want [2 3]", inner)
+			}
+		}},
+		{"empty map", map[string]int{}, func(t *testing.T, got any) {
+			m, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("= %T, want map[string]any", got)
+			}
+			if len(m) != 0 {
+				t.Errorf("len = %d, want 0", len(m))
+			}
+		}},
+		{"populated map", map[string]int{"a": 1, "b": 2}, func(t *testing.T, got any) {
+			m, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("= %T, want map[string]any", got)
+			}
+			if len(m) != 2 {
+				t.Fatalf("len = %d, want 2", len(m))
+			}
+			if m["a"] != 1 || m["b"] != 2 {
+				t.Errorf("values = %v, want a=1 b=2", m)
+			}
+		}},
+		{"nested map", map[string]any{"outer": map[string]int{"x": 1}}, func(t *testing.T, got any) {
+			m, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("= %T, want map[string]any", got)
+			}
+			inner, ok := m["outer"].(map[string]any)
+			if !ok {
+				t.Fatalf("inner = %T, want map[string]any", m["outer"])
+			}
+			if inner["x"] != 1 {
+				t.Errorf("inner[x] = %v, want 1", inner["x"])
+			}
+		}},
+		{"nil typed map pointer converts to nil", (*map[string]int)(nil), func(t *testing.T, got any) {
+			if got != nil {
+				t.Errorf("= %v (%T), want nil", got, got)
+			}
+		}},
+		{"populated struct with nested struct", Outer{Name: "test", Nested: Nested{Value: 42}}, func(t *testing.T, got any) {
+			m, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("= %T, want map[string]any", got)
+			}
+			if m["Name"] != "test" {
+				t.Errorf("Name = %v, want test", m["Name"])
+			}
+			nested, ok := m["Nested"].(map[string]any)
+			if !ok {
+				t.Fatalf("Nested = %T, want map[string]any", m["Nested"])
+			}
+			if nested["Value"] != 42 {
+				t.Errorf("Nested.Value = %v, want 42", nested["Value"])
+			}
+		}},
+		{"json-tagged struct keys", Tagged{Name: "n", Value: 1, NoTag: "x"}, func(t *testing.T, got any) {
+			m, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("= %T, want map[string]any", got)
+			}
+			// Tag-derived keys plus the untagged Go field name.
+			for _, key := range []string{"name", "value", "NoTag"} {
+				if _, exists := m[key]; !exists {
+					t.Errorf("missing key %q in %v", key, m)
+				}
+			}
+		}},
 	}
 
-	if m["Name"] != "test" {
-		t.Errorf("Expected Name='test', got %v", m["Name"])
-	}
-
-	nested, ok := m["Nested"].(map[string]any)
-	if !ok {
-		t.Fatalf("Expected Nested to be map[string]any, got %T", m["Nested"])
-	}
-	if nested["Value"] != 42 {
-		t.Errorf("Expected Nested.Value=42, got %v", nested["Value"])
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.verify(t, ConvertValue(tt.input))
+		})
 	}
 }
 
-func TestDefaultJSONIndent(t *testing.T) {
-	if DefaultJSONIndent != "  " {
-		t.Errorf("DefaultJSONIndent = %q, want '  '", DefaultJSONIndent)
+// TestIsComplexValueNilBoundaries pins IsComplexValue's nil-typed-value
+// boundaries: nil pointers and nil interfaces are never complex, and a slice
+// with a String method stays simple despite the slice kind.
+func TestIsComplexValueNilBoundaries(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want bool
+	}{
+		{"typed nil pointer to Stringer", (*fmt.Stringer)(nil), false},
+		{"nil Stringer interface", fmt.Stringer(nil), false},
+		{"nil typed pointer to slice", (*[]int)(nil), false},
+		{"slice with String method stays simple", stringerSlice{1}, false},
+		{"plain slice is complex", []int{1}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsComplexValue(tc.in); got != tc.want {
+				t.Errorf("IsComplexValue(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 
-func TestMaxConvertDepth(t *testing.T) {
-	if MaxConvertDepth != 100 {
-		t.Errorf("MaxConvertDepth = %d, want 100", MaxConvertDepth)
+// TestConvertValueNilBoundaries pins ConvertValue's nil handling: nil typed
+// pointers convert to nil, and a nil interface field (including one stored in
+// a non-nil any) converts to nil instead of panicking.
+func TestConvertValueNilBoundaries(t *testing.T) {
+	t.Run("nil typed pointer converts to nil", func(t *testing.T) {
+		var p *int
+		if got := ConvertValue(p); got != nil {
+			t.Errorf("ConvertValue(nil pointer) = %v, want nil", got)
+		}
+	})
+
+	t.Run("nil interface field inside struct", func(t *testing.T) {
+		type errHolder struct {
+			Err error `json:"err"`
+		}
+		got, ok := ConvertValue(errHolder{}).(map[string]any)
+		if !ok {
+			t.Fatalf("ConvertValue(struct) = %T, want map[string]any", got)
+		}
+		if v, exists := got["err"]; !exists || v != nil {
+			t.Errorf("struct nil-error field = %v (exists=%v), want nil", v, exists)
+		}
+	})
+
+	t.Run("non-nil any holding nil interface", func(t *testing.T) {
+		// A non-nil any whose dynamic value is a nil error exercises the
+		// reflect.Interface nil branch.
+		var nilErr error
+		var i any = nilErr
+		if got := ConvertValue(i); got != nil {
+			t.Errorf("ConvertValue(nil-in-any) = %v, want nil", got)
+		}
+	})
+}
+
+// TestConvertStructWithDepthNilErrorField pins the struct converter directly:
+// a nil error field round-trips as an explicit nil member.
+func TestConvertStructWithDepthNilErrorField(t *testing.T) {
+	type errHolder struct {
+		Err error `json:"err"`
+	}
+	got, ok := convertStructWithDepth(reflect.ValueOf(errHolder{}), 0).(map[string]any)
+	if !ok {
+		t.Fatalf("convertStructWithDepth() = %T, want map[string]any", got)
+	}
+	if v, exists := got["err"]; !exists || v != nil {
+		t.Errorf("nil error field = %v (exists=%v), want nil", v, exists)
 	}
 }
 
@@ -560,6 +730,83 @@ func TestJSONFieldName(t *testing.T) {
 	commaTag := reflect.StructField{Name: "EmptyName", Tag: `json:","`}
 	if got := JSONFieldName(commaTag); got != "EmptyName" {
 		t.Errorf("JSONFieldName(json comma tag) = %q, want %q", got, "EmptyName")
+	}
+}
+
+// TestJSONFieldDropped pins the drop predicate: a json tag whose name part is
+// "-" together with options must drop the field (matching encoding/json, which
+// never emits a literal "-" member), while the exact "-" tag keeps the field
+// under its Go name — dd's documented full-fidelity divergence.
+func TestJSONFieldDropped(t *testing.T) {
+	tests := []struct {
+		tag  string
+		want bool
+	}{
+		{"", false},
+		{"-", false}, // documented keep-behavior
+		{`-,`, true}, // encoding/json drops
+		{`-,omitempty`, true},
+		{`custom_name`, false},
+		{`opts_name,omitempty`, false},
+		{`,omitempty`, false},
+	}
+	for _, tt := range tests {
+		f := reflect.StructField{Name: "F", Tag: reflect.StructTag(`json:"` + tt.tag + `"}`)}
+		if got := JSONFieldDropped(f); got != tt.want {
+			t.Errorf("JSONFieldDropped(json:%s) = %v, want %v", tt.tag, got, tt.want)
+		}
+	}
+}
+
+// TestConvertValueDropsOptionsDropMarker pins the ConvertValue side of the
+// "-," handling: the field must not surface under a literal "-" key.
+func TestConvertValueDropsOptionsDropMarker(t *testing.T) {
+	// Built manually because declaring the tag on a struct field trips SA5008.
+	typ := reflect.StructOf([]reflect.StructField{
+		{Name: "Keep", Type: reflect.TypeFor[string](), Tag: `json:"keep"`},
+		{Name: "Drop", Type: reflect.TypeFor[string](), Tag: `json:"-,"`},
+	})
+	v := reflect.New(typ).Elem()
+	v.Field(0).SetString("visible")
+	v.Field(1).SetString("hidden")
+
+	got := ConvertValue(v.Interface()).(map[string]any)
+	if _, exists := got["-"]; exists {
+		t.Errorf("options drop-marker field emitted under \"-\": %v", got)
+	}
+	if got["keep"] != "visible" {
+		t.Errorf("keep field missing: %v", got)
+	}
+}
+
+// TestAnyValueNeedsFilterScan pins the filter pre-pass predicate: every Any-kind
+// shape whose rendering can carry text must trip the scan, while provably
+// pattern-blind scalars must not (the logger hot path consults this per field).
+func TestAnyValueNeedsFilterScan(t *testing.T) {
+	s := "text"
+	tests := []struct {
+		name  string
+		value any
+		want  bool
+	}{
+		{"nil", nil, false},
+		{"plain string", "text", true},
+		{"bool", true, false},
+		{"int", 42, false},
+		{"float", 4.2, false},
+		{"time", time.Unix(0, 0), false},
+		{"duration", time.Second, false},
+		{"error", errors.New("x"), true},
+		{"stringer", fmt.Stringer(nil), false}, // nil interface short-circuits earlier, but pin the type
+		{"string pointer", &s, true},
+		{"slice", []int{1}, true},
+		{"map", map[string]int{}, true},
+		{"struct", struct{ A int }{}, true},
+	}
+	for _, tt := range tests {
+		if got := AnyValueNeedsFilterScan(tt.value); got != tt.want {
+			t.Errorf("AnyValueNeedsFilterScan(%s) = %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
 

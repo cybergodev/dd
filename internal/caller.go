@@ -7,25 +7,32 @@ import (
 	"sync/atomic"
 )
 
-// callerCache caches caller information to reduce runtime.Caller calls.
-// Uses sync.Map for thread-safe concurrent access without locking.
-// Key: uintptr (program counter), Value: *callerCacheEntry
-var callerCache sync.Map
+// callerCache is a direct-mapped slot table of caller information, indexed by
+// a Fibonacci hash of the frame PC with exact-PC verification on the hit path.
+// Reads are a single atomic pointer load plus a uintptr compare — pprof showed
+// the previous sync.Map probe at ~4% of the logging hot path, and each hit
+// still replaces a per-entry runtime.Callers frame resolution. A collision
+// overwrites the slot (the eviction), bounding memory at the slot count and
+// keeping every lookup correct: a wrong slot never matches its stored PC.
+const callerCacheSlots = 1024
 
-// callerCacheEntry stores cached caller information
+var callerCacheTable [callerCacheSlots]atomic.Pointer[callerCacheEntry]
+
+// callerCacheEntry stores cached caller information for one frame PC.
 type callerCacheEntry struct {
+	pc        uintptr // owning frame PC; the hit-path verification key
 	file      string
 	line      int
 	formatted string // pre-formatted "file:line" string
 	isFunnel  bool   // frame is dd's own entry funnel (entry-capture validation)
 }
 
-// maxCallerCacheSize limits the cache size to prevent unbounded memory growth.
-// Each entry is ~100-200 bytes, so 10000 entries ~= 1-2 MB.
-const maxCallerCacheSize = 10000
-
-// callerCacheCount tracks the number of entries for size limiting
-var callerCacheCount atomic.Int32
+// callerCacheSlot returns the slot for a frame PC (Fibonacci hashing: return
+// PCs cluster on small alignments, so the product's high bits are the index).
+func callerCacheSlot(pc uintptr) *atomic.Pointer[callerCacheEntry] {
+	idx := (uint64(pc) * 0x9E3779B97F4A7C15 >> 54) & (callerCacheSlots - 1)
+	return &callerCacheTable[idx]
+}
 
 // callerPCPool pools []uintptr slices for GetCaller to reduce allocations.
 // Each slice is size 1 since we only need a single PC.
@@ -58,7 +65,7 @@ func GetCaller(callerDepth int, fullPath bool) string {
 }
 
 // callerForPC returns the formatted caller string for a single return program counter,
-// resolving file:line through callerCache.
+// resolving file:line through callerCacheTable.
 // On a cache hit it is a single map lookup plus an allocation-free format (line numbers < 100 use smallInts).
 // On a miss it resolves the frame via runtime.CallersFrames and caches the result.
 //
@@ -77,9 +84,10 @@ func callerForPCValidated(pc uintptr, fullPath bool) (string, bool) {
 
 // callerForPCLookup implements callerForPC and callerForPCValidated.
 func callerForPCLookup(pc uintptr, fullPath, validate bool) (string, bool) {
-	// Check cache first (fast path - no allocation needed)
-	if cached, ok := callerCache.Load(pc); ok {
-		entry := cached.(*callerCacheEntry)
+	// Check cache first (fast path - no allocation needed):
+	// one atomic load plus an exact-PC compare (see callerCacheSlot).
+	slot := callerCacheSlot(pc)
+	if entry := slot.Load(); entry != nil && entry.pc == pc {
 		if validate && entry.isFunnel {
 			return "", false
 		}
@@ -107,33 +115,19 @@ func callerForPCLookup(pc uintptr, fullPath, validate bool) (string, bool) {
 	// Get base name for short path version (always cache short path)
 	baseName := getBaseName(frame.File)
 
-	// Create cache entry with pre-formatted short path
-	formatted := formatCallerDirect(baseName, frame.Line)
+	// Create cache entry with pre-formatted short path and store it.
+	// A concurrent writer overwrites the slot's previous occupant — that
+	// overwrite IS the eviction, so there is no capacity bookkeeping at all;
+	// racing inserts resolve to whichever entry lands last (both are correct
+	// resolutions of the same PC).
 	entry := &callerCacheEntry{
+		pc:        pc,         // Hit-path verification key
 		file:      frame.File, // Store full path
 		line:      frame.Line,
-		formatted: formatted, // Pre-formatted short path
+		formatted: formatCallerDirect(baseName, frame.Line), // Pre-formatted short path
 		isFunnel:  frameIsFunnel,
 	}
-
-	// Store in cache with size limit
-	// SECURITY: Use CAS loop to ensure precise cache size limiting
-	for {
-		current := callerCacheCount.Load()
-		if current >= maxCallerCacheSize {
-			break // Cache full, skip caching
-		}
-		// Try to reserve a slot
-		if callerCacheCount.CompareAndSwap(current, current+1) {
-			// Slot reserved, now try to store
-			if _, loaded := callerCache.LoadOrStore(pc, entry); loaded {
-				// Another goroutine stored first, release our reserved slot
-				callerCacheCount.Add(-1)
-			}
-			break // Exit after successful reservation (whether stored or loaded)
-		}
-		// CAS failed, retry
-	}
+	slot.Store(entry)
 
 	// Return based on fullPath setting
 	if validate && frameIsFunnel {
@@ -142,7 +136,7 @@ func callerForPCLookup(pc uintptr, fullPath, validate bool) (string, bool) {
 	if fullPath {
 		return formatCallerDirect(frame.File, frame.Line), true
 	}
-	return formatted, true
+	return entry.formatted, true
 }
 
 // formatCallerDirect renders the full-path caller form (file:line). It concatenates per call —

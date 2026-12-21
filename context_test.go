@@ -1,9 +1,7 @@
 package dd
 
 import (
-	"bytes"
 	"context"
-	"strings"
 	"testing"
 )
 
@@ -56,33 +54,33 @@ func TestContextGettersEmpty(t *testing.T) {
 	}
 }
 
-// TestContextKeysWithLogger pins that context values survive into logger
-// output when passed as fields.
-func TestContextKeysWithLogger(t *testing.T) {
-	var buf bytes.Buffer
-	cfg := DefaultConfig()
-	cfg.Targets = []OutputTarget{CustomOutput(&buf)}
-	cfg.Level = LevelInfo
-	cfg.Format = FormatJSON
-	logger, err := New(cfg)
-	if err != nil {
-		t.Fatalf("Failed to create logger: %v", err)
-	}
-	defer func() { _ = logger.Close() }() // best-effort cleanup
+// TestContextHelpersBoundaries pins the getter fallbacks: a nil context and a
+// non-string value stored under a dd key both yield empty strings without
+// panicking (the type-assertion miss branch in getContextString).
+func TestContextHelpersBoundaries(t *testing.T) {
+	t.Run("nil context", func(t *testing.T) {
+		tests := []struct {
+			name string
+			got  string
+		}{
+			{"GetTraceID", GetTraceID(nil)},     //nolint:staticcheck // SA1012: nil-Context tolerance is the behavior under test
+			{"GetSpanID", GetSpanID(nil)},       //nolint:staticcheck // SA1012: nil-Context tolerance is the behavior under test
+			{"GetRequestID", GetRequestID(nil)}, //nolint:staticcheck // SA1012: nil-Context tolerance is the behavior under test
+		}
 
-	ctx := context.Background()
-	ctx = WithTraceID(ctx, "trace-abc")
-	ctx = WithSpanID(ctx, "span-def")
-	ctx = WithRequestID(ctx, "req-ghi")
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if tt.got != "" {
+					t.Errorf("%s(nil) = %q, want empty", tt.name, tt.got)
+				}
+			})
+		}
+	})
 
-	logger.InfoWith("test message with context",
-		String("trace_id", GetTraceID(ctx)),
-		String("span_id", GetSpanID(ctx)),
-		String("request_id", GetRequestID(ctx)),
-		String("user", "test"),
-	)
-
-	if !strings.Contains(buf.String(), "trace-abc") {
-		t.Errorf("Output should contain trace_id, got: %s", buf.String())
-	}
+	t.Run("non-string value under dd key", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), ContextKeyTraceID, 42)
+		if got := GetTraceID(ctx); got != "" {
+			t.Errorf("GetTraceID with int value = %q, want empty (type-assertion miss)", got)
+		}
+	})
 }

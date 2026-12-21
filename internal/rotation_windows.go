@@ -45,3 +45,10 @@ func isHardlink(file *os.File) (bool, error) {
 	// NumberOfLinks > 1 means the file has multiple hard links
 	return info.NumberOfLinks > 1, nil
 }
+
+// SyncDir is the Windows no-op stub for the POSIX directory fsync: directory
+// handles cannot be fsynced portably on Windows, and the caller treats the
+// result as non-fatal to the completed rotation.
+func SyncDir(dir string) error {
+	return nil
+}

@@ -59,6 +59,52 @@ func JSONFieldName(field reflect.StructField) string {
 	return name
 }
 
+// JSONFieldDropped reports whether a struct field must be excluded from walked output:
+// a `json` tag whose name part is "-" together with options ("-," or "-,opts")
+// means encoding/json drops the field, so emitting it under a literal "-" key
+// would diverge from the encoder the output claims to match.
+// The exact "-" tag (no options) is NOT covered — dd deliberately keeps such
+// fields under their Go name for full-fidelity log capture (see JSONFieldName).
+func JSONFieldDropped(field reflect.StructField) bool {
+	tag := field.Tag.Get("json")
+	if tag == "" || tag == "-" {
+		return false
+	}
+	if name, _, found := strings.Cut(tag, ","); found && name == "-" {
+		return true
+	}
+	return false
+}
+
+// AnyValueNeedsFilterScan reports whether an Any-kind field value can carry
+// text that the value patterns must sweep, so the logger's filtering pre-pass
+// must not skip the field. This is a FILTER-visibility predicate, deliberately
+// broader than IsComplexValue (which answers a rendering question):
+// plain strings, error/Stringer renderings, and pointer dereferences all
+// surface text in the output, and each was a shape the pre-pass skipped.
+// Only values whose rendering is provably pattern-blind (nil, plain numerics,
+// bools, time.Time/time.Duration) return false, keeping the common case free
+// of any extra work.
+func AnyValueNeedsFilterScan(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch v.(type) {
+	case string:
+		// A plain string inside an Any field renders verbatim, same as a
+		// FieldTypeString value — it must reach the pattern sweep too.
+		return true
+	case bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64, complex64, complex128,
+		time.Time, time.Duration:
+		return false
+	default:
+		return true
+	}
+}
+
 // MaxConvertDepth is the maximum recursion depth for ConvertValue.
 // This prevents stack overflow when converting deeply nested structures.
 const MaxConvertDepth = 100
@@ -353,7 +399,9 @@ func convertSpecialValue(val reflect.Value) (any, bool) {
 		// ConvertValue also feeds the debug Text/JSON helpers, which run outside any recover.
 		return SafeErrorString(v), true
 	case time.Time:
-		return v.Format(time.RFC3339), true
+		// RFC3339Nano matches encoding/json's time rendering so a value converted
+		// here and one encoded directly render identically.
+		return v.Format(time.RFC3339Nano), true
 	case time.Duration:
 		return v.String(), true
 	case fmt.Stringer:
@@ -421,7 +469,7 @@ func convertStructWithDepth(val reflect.Value, depth int) any {
 		field := val.Field(i)
 		fieldType := typ.Field(i)
 
-		if !field.CanInterface() {
+		if !field.CanInterface() || JSONFieldDropped(fieldType) {
 			continue
 		}
 

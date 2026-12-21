@@ -7,27 +7,72 @@ import (
 	"time"
 )
 
-func TestRateLimiter_BasicRateLimit(t *testing.T) {
-	config := &RateLimitConfig{
-		MaxMessagesPerSecond: 10,
-		MaxBytesPerSecond:    0, // Disabled
-		BurstSize:            5,
-		Strategy:             RateLimitStrategyDrop,
+// TestRateLimiterAllowance merges the allowance scenarios: message-cap drop,
+// byte-budget pass/drop, the oversized-message probe, sampling, burst-only and
+// a never-binding rate. Every row asserts a closed [minAllowed, maxAllowed]
+// window that a never-limiting limiter violates wherever the budget should
+// bind — the old one-sided `allowed < N` checks could not fail "broken open".
+// Window values are exact where the loop is deterministic; the sampling row
+// tolerates counting jitter but still fails a 2x-off sampler.
+func TestRateLimiterAllowance(t *testing.T) {
+	tests := []struct {
+		name         string
+		msgLimit     int
+		byteLimit    int
+		burst        int
+		strategy     RateLimitStrategy
+		samplingRate int
+		probeSize    int // leading oversized probe; 0 = none
+		size         int // per-message size for the counted loop
+		calls        int
+		minAllowed   int
+		maxAllowed   int
+	}{
+		// 10/sec + 5 burst of a 20-message burst: exactly 15 admitted.
+		{"message drop at cap", 10, 0, 5, RateLimitStrategyDrop, 0, 0, 100, 20, 15, 15},
+		// 20 x 5 bytes = 100-byte budget exactly: all pass (old check was a
+		// one-sided `>= 15` that even a fully broken limiter satisfied).
+		{"bytes within budget all pass", 0, 100, 10, RateLimitStrategyDrop, 0, 0, 5, 20, 20, 20},
+		// 20 x 15 bytes over a 100-byte budget: 6 via the counter + 6 via
+		// byte tokens, the rest dropped. A never-limiting limiter admits 20.
+		{"bytes over budget drop surplus", 0, 100, 0, RateLimitStrategyDrop, 0, 0, 15, 20, 12, 12},
+		// A 10000-byte message cannot fit budget or tokens; the rejection must
+		// not consume the byte budget for the 5-byte messages that follow.
+		{"oversized probe rejected small still pass", 0, 100, 10, RateLimitStrategyDrop, 0, 10000, 5, 20, 20, 20},
+		// 5/sec + 2 burst guaranteed, then 1-in-2 sampling of 93 over-limit
+		// messages ≈ 53 admitted. 1-in-4 (≈30) or keep-all (100) both fail.
+		{"sampling keeps about half", 5, 0, 2, RateLimitStrategySample, 2, 0, 100, 100, 45, 60},
+		// 1/sec + 50 burst: exactly 51 of 100 admitted.
+		{"burst only without sustained rate", 1, 0, 50, RateLimitStrategyDrop, 0, 0, 100, 100, 51, 51},
+		// A rate far above the call count must admit everything.
+		{"very high rate allows all", 1000000, 0, 100000, RateLimitStrategyDrop, 0, 0, 100, 10000, 10000, 10000},
 	}
 
-	rl := NewRateLimiter(config)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rl := NewRateLimiter(&RateLimitConfig{
+				MaxMessagesPerSecond: tt.msgLimit,
+				MaxBytesPerSecond:    int64(tt.byteLimit),
+				BurstSize:            tt.burst,
+				Strategy:             tt.strategy,
+				SamplingRate:         tt.samplingRate,
+			})
 
-	// First messages should pass (up to MaxMessagesPerSecond + BurstSize)
-	allowed := 0
-	for i := 0; i < 20; i++ {
-		if !rl.ShouldRateLimit(100) {
-			allowed++
-		}
-	}
+			if tt.probeSize != 0 && !rl.ShouldRateLimit(tt.probeSize) {
+				t.Errorf("oversized probe of %d bytes should be rate limited", tt.probeSize)
+			}
 
-	// Should allow MaxMessagesPerSecond (10) + BurstSize (5) = 15
-	if allowed != 15 {
-		t.Errorf("Expected 15 messages allowed, got %d", allowed)
+			allowed := 0
+			for i := 0; i < tt.calls; i++ {
+				if !rl.ShouldRateLimit(tt.size) {
+					allowed++
+				}
+			}
+
+			if allowed < tt.minAllowed || allowed > tt.maxAllowed {
+				t.Errorf("allowed = %d, want [%d, %d]", allowed, tt.minAllowed, tt.maxAllowed)
+			}
+		})
 	}
 }
 
@@ -83,57 +128,6 @@ func TestAllowBytesBoundaries(t *testing.T) {
 	}
 	if !rl.AllowBytes(-5) {
 		t.Error("negative msgSize should be allowed")
-	}
-}
-
-func TestRateLimiter_ByteRateLimit(t *testing.T) {
-	config := &RateLimitConfig{
-		MaxMessagesPerSecond: 0,   // Disabled
-		MaxBytesPerSecond:    100, // 100 bytes/sec
-		BurstSize:            10,
-		Strategy:             RateLimitStrategyDrop,
-	}
-
-	rl := NewRateLimiter(config)
-
-	// Small messages should pass
-	allowed := 0
-	for i := 0; i < 20; i++ {
-		if !rl.ShouldRateLimit(5) { // 5 bytes each
-			allowed++
-		}
-	}
-
-	// Should allow about 100/5 = 20 messages (byte limit)
-	// Plus burst buffer
-	if allowed < 15 {
-		t.Errorf("Expected at least 15 messages allowed, got %d", allowed)
-	}
-}
-
-func TestRateLimiter_SampleStrategy(t *testing.T) {
-	config := &RateLimitConfig{
-		MaxMessagesPerSecond: 5,
-		MaxBytesPerSecond:    0,
-		BurstSize:            2,
-		Strategy:             RateLimitStrategySample,
-		SamplingRate:         2, // Keep 1 in 2
-	}
-
-	rl := NewRateLimiter(config)
-
-	// After burst is exhausted, sampling should keep ~50%
-	allowed := 0
-	for i := 0; i < 100; i++ {
-		if !rl.ShouldRateLimit(100) {
-			allowed++
-		}
-	}
-
-	// Should allow MaxMessagesPerSecond (5) + BurstSize (2) + ~50% of remaining
-	// 5 + 2 = 7 guaranteed, then sampling from 93 messages = ~46 more
-	if allowed < 30 || allowed > 70 {
-		t.Errorf("Expected ~50 messages with sampling, got %d", allowed)
 	}
 }
 
@@ -341,83 +335,6 @@ func TestRateLimiter_NewSecondReset(t *testing.T) {
 // RATE LIMITER BOUNDARY TESTS
 // ============================================================================
 
-func TestRateLimiter_VeryLargeMessage(t *testing.T) {
-	config := &RateLimitConfig{
-		MaxMessagesPerSecond: 0,   // Disabled
-		MaxBytesPerSecond:    100, // 100 bytes/sec
-		BurstSize:            10,
-		Strategy:             RateLimitStrategyDrop,
-	}
-
-	rl := NewRateLimiter(config)
-
-	// Very large message should be rate limited immediately
-	if !rl.ShouldRateLimit(10000) {
-		t.Error("Very large message should be rate limited")
-	}
-
-	// Small messages should still pass until burst is exhausted
-	allowed := 0
-	for i := 0; i < 20; i++ {
-		if !rl.ShouldRateLimit(5) {
-			allowed++
-		}
-	}
-
-	if allowed < 10 {
-		t.Errorf("Expected at least 10 small messages allowed, got %d", allowed)
-	}
-}
-
-func TestRateLimiter_VeryHighRate(t *testing.T) {
-	// Very high rate should effectively allow all messages
-	config := &RateLimitConfig{
-		MaxMessagesPerSecond: 1000000, // 1M messages/sec
-		MaxBytesPerSecond:    0,
-		BurstSize:            100000,
-		Strategy:             RateLimitStrategyDrop,
-	}
-
-	rl := NewRateLimiter(config)
-
-	allowed := 0
-	for i := 0; i < 10000; i++ {
-		if !rl.ShouldRateLimit(100) {
-			allowed++
-		}
-	}
-
-	// All should be allowed
-	if allowed != 10000 {
-		t.Errorf("Expected all 10000 messages allowed, got %d", allowed)
-	}
-}
-
-func TestRateLimiter_BurstOnly(t *testing.T) {
-	// Only burst, no sustained rate
-	config := &RateLimitConfig{
-		MaxMessagesPerSecond: 1, // Very low
-		MaxBytesPerSecond:    0,
-		BurstSize:            50,
-		Strategy:             RateLimitStrategyDrop,
-	}
-
-	rl := NewRateLimiter(config)
-
-	// Should allow burst
-	allowed := 0
-	for i := 0; i < 100; i++ {
-		if !rl.ShouldRateLimit(100) {
-			allowed++
-		}
-	}
-
-	// Should allow approximately MaxMessagesPerSecond + BurstSize
-	if allowed < 40 || allowed > 60 {
-		t.Errorf("Expected ~50 messages (burst), got %d", allowed)
-	}
-}
-
 // TestRateLimiter_AllowBytesRollbackNeverNegative pins the byte-gate rollback
 // floor. AllowBytes' messageCount rollback assumed a prior AllowMessage had
 // incremented the same limiter in the same window, but the logger loads its
@@ -473,5 +390,88 @@ func TestRateLimiter_AllowBytesRollbackNeverNegative(t *testing.T) {
 	}
 	if got := rl2.Stats().MessageCount; got != 5 {
 		t.Fatalf("messageCount = %d after rollback, want 5", got)
+	}
+}
+
+// TestRateLimiter_BurstRestoreClamp pins the spend/reset race fix (F-E,
+// white-box): the compensating restore must clamp at BurstSize, because a
+// second-boundary reset (tokens.Store(BurstSize)) can interleave between the
+// spend and the restore (spend to −1 → Store → Add(1) = BurstSize+1).
+func TestRateLimiter_BurstRestoreClamp(t *testing.T) {
+	rl := NewRateLimiter(&RateLimitConfig{
+		MaxMessagesPerSecond: 1,
+		MaxBytesPerSecond:    0,
+		BurstSize:            5,
+		Strategy:             RateLimitStrategyDrop,
+	})
+
+	tests := []struct {
+		name   string
+		stored int64 // token value as left by an interleaving reset
+		want   int64
+	}{
+		{"normal restore under the cap", 0, 1},
+		{"restore at the cap stays capped", 5, 5},
+		{"overshoot from an interleaved reset is clamped", 8, 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rl.tokens.Store(tt.stored)
+			rl.restoreBurstToken()
+			if got := rl.tokens.Load(); got != tt.want {
+				t.Errorf("tokens after restore = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestRateLimiter_BurstNeverExceedsCapUnderResets stresses the same
+// interleaving under concurrency: workers hammer AllowMessage (whose
+// restores are the clamp subjects) while the window is forced to reset,
+// sampling tokens with a tolerance for restores still in flight and an exact
+// cap once quiescent.
+func TestRateLimiter_BurstNeverExceedsCapUnderResets(t *testing.T) {
+	const burst = 8
+	const workers = 4
+	rl := NewRateLimiter(&RateLimitConfig{
+		MaxMessagesPerSecond: 1, // every call past the first spends a burst token
+		MaxBytesPerSecond:    0,
+		BurstSize:            burst,
+		Strategy:             RateLimitStrategyDrop,
+	})
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					rl.AllowMessage()
+				}
+			}
+		}()
+	}
+
+	// A sampled token count may transiently exceed the cap only while a
+	// restore's clamp CAS is still in flight: at most one Add(1) per worker.
+	const tolerance = int64(burst + workers)
+	for range 200 {
+		rl.currentSecond.Store(rl.currentSecond.Load() - 1) // force a window reset
+		if got := rl.tokens.Load(); got > tolerance {
+			wg.Wait() // avoid leaking workers past a Fatal
+			close(stop)
+			t.Fatalf("tokens reached %d, want <= %d (BurstSize %d + in-flight restores)", got, tolerance, burst)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	if got := rl.tokens.Load(); got > burst {
+		t.Errorf("tokens after quiescence = %d, want <= BurstSize %d", got, burst)
 	}
 }

@@ -45,6 +45,12 @@ type OutputTarget struct {
 	MaxAge     time.Duration
 	Compress   bool
 
+	// Sync enables fsync durability for OutputFile targets (audit-grade).
+	// When set, the file is synced after each write and around rotation/close,
+	// so acknowledged entries survive a power loss or kernel panic. The
+	// throughput cost is substantial (one disk flush per entry); off by default.
+	Sync bool
+
 	// Custom writer (OutputCustom only).
 	Writer io.Writer
 }
@@ -101,8 +107,10 @@ type Config struct {
 
 	// Time settings
 	// TimeFormat renders timestamps when IncludeTime is set.
-	// The presets use second-precision layouts (RFC3339): JSONL consumers
-	// that order by timestamp see second granularity by default.
+	// The JSON/production presets use second-precision layouts (RFC3339): JSONL
+	// consumers that order by timestamp see second granularity by default.
+	// The development preset instead uses a time-only millisecond layout
+	// ("15:04:05.000"), which also bypasses the per-second timestamp cache.
 	// For sub-second ordering set a fractional layout such as time.RFC3339Nano
 	// (fractional layouts bypass the per-second timestamp cache and format per entry).
 	TimeFormat   string

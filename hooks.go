@@ -106,7 +106,9 @@ type HookContext struct {
 // The detection counts library dispatch frames on the stack,
 // so logging through a DIFFERENT logger from inside a hook is also caught,
 // and that entry is likewise written without its hooks.
-// Single-shot events (HookOnRotate, HookOnClose) may log safely.
+// Single-shot events (HookOnRotate, HookOnClose) cannot recurse; by OnClose time,
+// however, the logger is already marked closed, so entries logged through it are
+// dropped — write persistent shutdown information to an external target instead.
 type Hook func(ctx context.Context, hookCtx *HookContext) error
 
 // HookErrorHandler handles errors that occur during hook execution,
@@ -144,7 +146,11 @@ func NewHookRegistry() *HookRegistry {
 
 // SetErrorHandler sets the error handler for this registry.
 // Pass nil to remove the error handler and restore default behavior.
+// A nil registry is a no-op, matching Trigger/clone's nil tolerance.
 func (r *HookRegistry) SetErrorHandler(handler HookErrorHandler) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.errorHandler = handler
@@ -155,7 +161,7 @@ func (r *HookRegistry) SetErrorHandler(handler HookErrorHandler) {
 // Multiple hooks can be registered for the same event.
 // Hooks are executed in the order they were added.
 func (r *HookRegistry) Add(event HookEvent, hook Hook) {
-	if hook == nil {
+	if r == nil || hook == nil {
 		return
 	}
 	r.mu.Lock()
@@ -169,7 +175,11 @@ func (r *HookRegistry) Add(event HookEvent, hook Hook) {
 }
 
 // Remove removes all hooks for a specific event type.
+// A nil registry is a no-op, matching Trigger/clone's nil tolerance.
 func (r *HookRegistry) Remove(event HookEvent) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.hooks, event)
@@ -313,7 +323,11 @@ func (r *HookRegistry) countFor(event HookEvent) int {
 }
 
 // Clear removes all registered hooks.
+// A nil registry is a no-op, matching Trigger/clone's nil tolerance.
 func (r *HookRegistry) Clear() {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.hooks = make(map[HookEvent][]Hook)
@@ -334,7 +348,8 @@ func (r *HookRegistry) Clear() {
 type HooksConfig struct {
 	// BeforeLog hooks are called before a log message is written.
 	BeforeLog []Hook
-	// AfterLog hooks are called after a log message is successfully written.
+	// AfterLog hooks are called after a log message is written — even when the
+	// write fails (write errors surface via HookOnError).
 	AfterLog []Hook
 	// OnFilter hooks are called when sensitive data is filtered.
 	OnFilter []Hook

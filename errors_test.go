@@ -17,117 +17,36 @@ import (
 	"github.com/cybergodev/dd/internal"
 )
 
-// TestWriterErrorBoundary pins the nil-safety and formatting contract of
-// WriterError, the per-writer failure record inside MultiWriterError.
-func TestWriterErrorBoundary(t *testing.T) {
-	t.Run("nil WriterError Error", func(t *testing.T) {
-		var e *WriterError
-		if got := e.Error(); got != "<nil WriterError>" {
-			t.Errorf("nil WriterError.Error() = %q, want %q", got, "<nil WriterError>")
-		}
-	})
+// ============================================================================
+// LOGGERERROR TEST CONSTRUCTORS
+// ============================================================================
 
-	t.Run("nil WriterError Unwrap", func(t *testing.T) {
-		var e *WriterError
-		if got := e.Unwrap(); got != nil {
-			t.Errorf("nil WriterError.Unwrap() = %v, want nil", got)
-		}
-	})
-
-	t.Run("WriterError with nil Err", func(t *testing.T) {
-		e := &WriterError{Index: 0, Writer: io.Discard, Err: nil}
-		if got := e.Error(); !strings.Contains(got, "unknown error") {
-			t.Errorf("WriterError with nil Err should contain 'unknown error', got: %s", got)
-		}
-	})
-
-	t.Run("WriterError Unwrap returns the cause", func(t *testing.T) {
-		cause := errors.New("disk full")
-		e := &WriterError{Index: 2, Writer: io.Discard, Err: cause}
-		if got := e.Unwrap(); !errors.Is(got, cause) {
-			t.Errorf("WriterError.Unwrap() = %v, want %v", got, cause)
-		}
-	})
+// newError creates a new LoggerError with the given code and message.
+// Test-only constructor: production code returns plain sentinel-wrapped
+// errors (fmt.Errorf + %w), so these helpers live with the tests that
+// exercise LoggerError's Is/Unwrap behavior directly.
+func newError(code, message string) *LoggerError {
+	return &LoggerError{
+		Code:    code,
+		Message: message,
+	}
 }
 
-// TestMultiWriterErrorBoundary pins the aggregation contract of
-// MultiWriterError for nil, empty, single and multiple failure sets.
-func TestMultiWriterErrorBoundary(t *testing.T) {
-	t.Run("nil receiver accessors", func(t *testing.T) {
-		var e *MultiWriterError
-		if got := e.Error(); got != "" {
-			t.Errorf("nil MultiWriterError.Error() = %q, want empty", got)
-		}
-		if e.HasErrors() {
-			t.Error("nil MultiWriterError.HasErrors() should be false")
-		}
-		if got := e.ErrorCount(); got != 0 {
-			t.Errorf("nil MultiWriterError.ErrorCount() = %d, want 0", got)
-		}
-		if got := e.FirstError(); got != nil {
-			t.Errorf("nil MultiWriterError.FirstError() = %v, want nil", got)
-		}
-		if got := e.Unwrap(); got != nil {
-			t.Errorf("nil MultiWriterError.Unwrap() = %v, want nil", got)
-		}
-	})
-
-	t.Run("empty", func(t *testing.T) {
-		e := &MultiWriterError{Errors: nil}
-		if e.HasErrors() || e.ErrorCount() != 0 || e.FirstError() != nil {
-			t.Error("empty MultiWriterError should report no errors")
-		}
-	})
-
-	t.Run("single error", func(t *testing.T) {
-		e := &MultiWriterError{
-			Errors: []WriterError{{Index: 0, Err: errors.New("write failed")}},
-		}
-		if !e.HasErrors() {
-			t.Error("should have errors")
-		}
-		if e.ErrorCount() != 1 {
-			t.Errorf("ErrorCount() = %d, want 1", e.ErrorCount())
-		}
-		if !strings.Contains(e.Error(), "write failed") {
-			t.Errorf("Error() = %q, want to contain 'write failed'", e.Error())
-		}
-	})
-
-	t.Run("multiple errors", func(t *testing.T) {
-		e := &MultiWriterError{
-			Errors: []WriterError{
-				{Index: 0, Err: errors.New("error 0")},
-				{Index: 1, Err: errors.New("error 1")},
-			},
-		}
-		if e.ErrorCount() != 2 {
-			t.Errorf("ErrorCount() = %d, want 2", e.ErrorCount())
-		}
-		if !strings.Contains(e.Error(), "multiple writer errors") {
-			t.Errorf("Error() should contain 'multiple writer errors', got: %s", e.Error())
-		}
-		if unwrapped := e.Unwrap(); len(unwrapped) != 2 {
-			t.Errorf("Unwrap() returned %d errors, want 2", len(unwrapped))
-		}
-	})
-
-	t.Run("FirstError returns first", func(t *testing.T) {
-		e := &MultiWriterError{
-			Errors: []WriterError{
-				{Index: 0, Err: errors.New("first")},
-				{Index: 1, Err: errors.New("second")},
-			},
-		}
-		first := e.FirstError()
-		if first == nil {
-			t.Fatal("FirstError() should not be nil")
-		}
-		if !strings.Contains(first.Error(), "first") {
-			t.Errorf("FirstError() = %v, want to contain 'first'", first)
-		}
-	})
+// wrapError wraps an existing error with a code and message.
+// If the error is nil, returns nil. Test-only (see newError).
+func wrapError(code, message string, cause error) *LoggerError {
+	if cause == nil {
+		return nil
+	}
+	return &LoggerError{
+		Code:    code,
+		Message: message,
+		Cause:   cause,
+	}
 }
+
+// TestWriterErrorBoundary moved to writers_test.go (writer-contract test).
+// TestMultiWriterErrorBoundary moved to writers_test.go (writer-contract test).
 
 // TestErrorIsAllSentinels walks every sentinel/error-code pair so a new
 // sentinel without a code mapping (or vice versa) fails here first.
@@ -153,6 +72,8 @@ func TestErrorIsAllSentinels(t *testing.T) {
 		{"ErrNullByte", ErrNullByte, errCodeNullByte},
 		{"ErrInvalidPath", ErrInvalidPath, errCodeInvalidPath},
 		{"ErrSymlinkNotAllowed", ErrSymlinkNotAllowed, errCodeSymlinkNotAllowed},
+		{"ErrHardlinkNotAllowed", ErrHardlinkNotAllowed, errCodeHardlinkNotAllowed},
+		{"ErrOverlongEncoding", ErrOverlongEncoding, errCodeOverlongEncoding},
 		{"ErrMaxSizeExceeded", ErrMaxSizeExceeded, errCodeMaxSizeExceeded},
 		{"ErrMaxBackupsExceeded", ErrMaxBackupsExceeded, errCodeMaxBackupsExceeded},
 		{"ErrBufferSizeTooLarge", ErrBufferSizeTooLarge, errCodeBufferSizeTooLarge},
@@ -426,24 +347,9 @@ func TestErrorsAs(t *testing.T) {
 	}
 }
 
-// TestMultiWriterErrorAddError pins the internal addError accumulation.
-func TestMultiWriterErrorAddError(t *testing.T) {
-	err := &MultiWriterError{}
-
-	if err.ErrorCount() != 0 {
-		t.Error("Initial error count should be 0")
-	}
-
-	err.addError(0, io.Discard, errors.New("error 1"))
-	if err.ErrorCount() != 1 {
-		t.Errorf("Error count should be 1, got %d", err.ErrorCount())
-	}
-
-	err.addError(1, io.Discard, errors.New("error 2"))
-	if err.ErrorCount() != 2 {
-		t.Errorf("Error count should be 2, got %d", err.ErrorCount())
-	}
-}
+// TestMultiWriterErrorAddError deleted: the white-box addError poke is
+// covered end-to-end by the MultiWriter failure-accumulation tests in
+// writers_test.go.
 
 // This file targets error paths and boundary conditions the main suites
 // leave unexercised: rotation failure recovery, legacy integrity
@@ -542,65 +448,7 @@ func TestVerifyLegacySignatures(t *testing.T) {
 	})
 }
 
-// TestEntryDispatchGate pins the gate semantics of the LoggerEntry arg-family
-// dispatchers: message formatting (user String()/Error() methods included)
-// must not run for entries the level gate rejects, and a passing gate must
-// format and write the message. Formerly exercised via the logWithLazyMessage
-// closure; the direct shouldLog in the dispatchers carries the same contract.
-// countingStringer is defined in logger_test.go.
-func TestEntryDispatchGate(t *testing.T) {
-	t.Run("nil entry is a no-op", func(t *testing.T) {
-		var e *LoggerEntry
-		e.entryLogDispatch(LevelInfo, "boom")        // must not panic
-		e.entryLogfDispatch(LevelInfo, "boom %v", 1) // must not panic
-	})
-
-	t.Run("nil logger is a no-op", func(t *testing.T) {
-		e := &LoggerEntry{}
-		e.entryLogDispatch(LevelInfo, "boom")        // must not panic
-		e.entryLogfDispatch(LevelInfo, "boom %v", 1) // must not panic
-	})
-
-	t.Run("gate rejection skips argument formatting", func(t *testing.T) {
-		l, err := New(Config{Level: LevelWarn})
-		if err != nil {
-			t.Fatalf("New() error = %v", err)
-		}
-		defer func() { _ = l.Close() }() // best-effort cleanup
-		e := l.WithField("k", "v")
-
-		var count int32
-		arg := countingStringer{calls: &count}
-		e.entryLogDispatch(LevelInfo, arg)
-		e.entryLogfDispatch(LevelInfo, "%v", arg)
-		if count != 0 {
-			t.Errorf("argument formatted %d times although the level gate rejects Info", count)
-		}
-	})
-
-	t.Run("gate pass formats the arguments and writes the message", func(t *testing.T) {
-		var buf bytes.Buffer
-		l, err := New(Config{
-			Level:   LevelDebug,
-			Targets: []OutputTarget{CustomOutput(&buf)},
-		})
-		if err != nil {
-			t.Fatalf("New() error = %v", err)
-		}
-		defer func() { _ = l.Close() }() // best-effort cleanup
-		e := l.WithField("k", "v")
-
-		e.entryLogDispatch(LevelWarn, "lazy-df21")
-		e.entryLogfDispatch(LevelWarn, "formatted-%d", 42)
-		out := buf.String()
-		if !strings.Contains(out, "lazy-df21") {
-			t.Errorf("output %q does not contain the dispatched message", out)
-		}
-		if !strings.Contains(out, "formatted-42") {
-			t.Errorf("output %q does not contain the formatted message", out)
-		}
-	})
-}
+// TestEntryDispatchGate rows re-homed to TestLoggerEntrySkipsFormattingWhenLevelDisabled (orchestrator).
 
 func TestNewFromInternalConfigErrorPaths(t *testing.T) {
 	t.Run("invalid audit config fails with wrapped error", func(t *testing.T) {
@@ -815,15 +663,17 @@ func TestAuditLoggerWriteEventNilOutput(t *testing.T) {
 }
 
 func TestReplaceWithPatternCancelledContext(t *testing.T) {
+	// AD-003: cancellation is fail-closed — a canceled filter returns
+	// "[REDACTED]" for the whole input, never the unfiltered input
+	// (the old contract published the raw input on cancellation).
 	f := newSensitiveDataFilterWithPatterns(
 		[]*regexp.Regexp{regexp.MustCompile(`secret`)}, nil, time.Second)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	const input = "secret value"
-	if got := f.replaceWithPatternWithContext(ctx, input, regexp.MustCompile(`secret`)); got != input {
-		t.Errorf("replaceWithPatternWithContext(cancelled) = %q, want input unchanged", got)
+	if got := f.replaceWithPatternWithContext(ctx, "secret value", regexp.MustCompile(`secret`)); got != "[REDACTED]" {
+		t.Errorf("replaceWithPatternWithContext(cancelled) = %q, want [REDACTED]", got)
 	}
 }
 
